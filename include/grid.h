@@ -8,9 +8,6 @@
 // grid cell types
 enum class grid_cell_t { CELL_LIQUID, CELL_AIR, CELL_WALL };
 
-// velocity component selector for interpolation
-enum class VelocityComponent { VX, VY };
-
 class Grid {
  private:
   int size_x, size_y;   // size x * y

@@ -6,11 +6,10 @@
 
 // button states for state machine
 enum class ButtonState {
-  IDLE,              // waiting for button press
-  PRESSED,           // button is held down, waiting to see if short or long press
-  RELEASED_ONCE,     // released after short press, waiting for possible double tap
-  LONG_PRESS_ACTIVE, // long press threshold exceeded, waiting for release
-  WAIT_RELEASE       // action taken, waiting for finger to lift before returning to idle
+  IDLE,           // waiting for button press
+  PRESSED,        // button is held down, waiting to see if short or long press
+  RELEASED_ONCE,  // released after short press, waiting for possible double tap
+  WAIT_RELEASE    // action taken, waiting for finger to lift before returning to idle
 };
 
 // color presets

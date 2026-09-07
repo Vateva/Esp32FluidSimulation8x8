@@ -157,7 +157,7 @@ void ButtonHandler::update() {
         Serial.println("Short press detected, waiting for possible double-tap...");
       } else if (current && (millis() - press_start_time >= LONG_PRESS_THRESHOLD)) {
         // still held and exceeded long press threshold
-        current_state = ButtonState::LONG_PRESS_ACTIVE;
+        current_state = ButtonState::WAIT_RELEASE;
         cycleFoam();
         Serial.println("Long press triggered!");
       }
@@ -180,16 +180,8 @@ void ButtonHandler::update() {
       }
       break;
 
-    case ButtonState::LONG_PRESS_ACTIVE:
-      // long press action already taken, wait for user to release
-      if (just_released) {
-        current_state = ButtonState::IDLE;
-        Serial.println("Long press released, returning to idle");
-      }
-      break;
-      
     case ButtonState::WAIT_RELEASE:
-      // action was taken (e.g. after double-tap), wait for finger to lift
+      // action was taken (long press or double tap), wait for finger to lift
       // this prevents immediately detecting another press on the next loop
       if (just_released) {
         current_state = ButtonState::IDLE;

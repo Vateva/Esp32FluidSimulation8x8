@@ -724,11 +724,9 @@ void Grid::pushParticlesApart(Particle* particles, int num_particles, int num_it
           for (int j = first_idx; j < last_idx; j++) {
             int id = cell_particle_ids[j];
 
-            // don't compare particle with itself
-            if (id == i) continue;
-            // symmetric check: skip if we've already handled this pair
-            // when we processed particle 'id' we already pushed it away from 'i'
-            // this reduces the number of expensive distance checks
+            // symmetric check: skip if we've already handled this pair, which
+            // also skips the particle itself. when we processed particle 'id'
+            // we already pushed it away from 'i'
             if (id <= i) continue;
 
             float qx = particles[id].x_pos;
@@ -772,10 +770,11 @@ void Grid::updateParticleDensity(Particle* particles, int num_particles) {
   // using bilinear interpolation (same as velocity transfer)
   // the result is used for drift compensation in incompressibility solver
 
-  int n = size_y;
-  float h = cell_size;
-  float h1 = 1.0f * inv_cell_size;
-  float h2 = 0.5f * cell_size;  // half cell size for centering
+  float half_cell = 0.5f * cell_size;  // density samples sit at cell centers
+  float max_pos_x = (size_x - 1) * cell_size;
+  float max_pos_y = (size_y - 1) * cell_size;
+  int max_cell_i = size_x - 2;
+  int max_cell_j = size_y - 2;
 
   // clear density array
   for (int i = 0; i < num_cells; i++) {
@@ -784,31 +783,29 @@ void Grid::updateParticleDensity(Particle* particles, int num_particles) {
 
   // scatter particle contributions to grid using bilinear weights
   for (int i = 0; i < num_particles; i++) {
-    float x = particles[i].x_pos;
-    float y = particles[i].y_pos;
-
     // clamp position to valid range
-    x = utils::clamp(x, h, (size_x - 1) * h);
-    y = utils::clamp(y, h, (size_y - 1) * h);
+    float x = utils::clamp(particles[i].x_pos, cell_size, max_pos_x);
+    float y = utils::clamp(particles[i].y_pos, cell_size, max_pos_y);
 
-    // find cell indices (offset by h2 because density is at cell centers)
-    int x0 = (int)((x - h2) * h1);
-    float tx = ((x - h2) - x0 * h) * h1;  // fractional position in cell
-    int x1 = (x0 + 1 < size_x - 2) ? x0 + 1 : size_x - 2;
+    // find cell indices, shifted by half a cell because density is at cell centers
+    int x0 = (int)((x - half_cell) * inv_cell_size);
+    float tx = ((x - half_cell) - x0 * cell_size) * inv_cell_size;  // fractional position in cell
+    int x1 = (x0 + 1 < max_cell_i) ? x0 + 1 : max_cell_i;
 
-    int y0 = (int)((y - h2) * h1);
-    float ty = ((y - h2) - y0 * h) * h1;
-    int y1 = (y0 + 1 < size_y - 2) ? y0 + 1 : size_y - 2;
+    int y0 = (int)((y - half_cell) * inv_cell_size);
+    float ty = ((y - half_cell) - y0 * cell_size) * inv_cell_size;
+    int y1 = (y0 + 1 < max_cell_j) ? y0 + 1 : max_cell_j;
 
     // bilinear weights
     float sx = 1.0f - tx;
     float sy = 1.0f - ty;
 
-    // add weighted contribution to four surrounding cells
-    if (x0 < size_x && y0 < size_y) particle_density[x0 * n + y0] += sx * sy;
-    if (x1 < size_x && y0 < size_y) particle_density[x1 * n + y0] += tx * sy;
-    if (x1 < size_x && y1 < size_y) particle_density[x1 * n + y1] += tx * ty;
-    if (x0 < size_x && y1 < size_y) particle_density[x0 * n + y1] += sx * ty;
+    // add weighted contribution to four surrounding cells. the clamps above
+    // already keep every index inside the grid, so no bounds check is needed
+    particle_density[x0 * size_y + y0] += sx * sy;
+    particle_density[x1 * size_y + y0] += tx * sy;
+    particle_density[x1 * size_y + y1] += tx * ty;
+    particle_density[x0 * size_y + y1] += sx * ty;
   }
 
   // compute rest density on first call (when it's still zero)

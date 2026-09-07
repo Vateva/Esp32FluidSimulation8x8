@@ -4,10 +4,6 @@
 #include "utils.h"
 #include "button.h"
 
-#include <WiFi.h>
-#include <esp_bt.h>
-#include <esp_wifi.h>
-
 // global instances
 Adafruit_NeoPixel matrix = Adafruit_NeoPixel(NUM_LEDS, LED_PIN, NEO_RGB + NEO_KHZ800);
 Grid grid;                          // single grid instance for the simulation
@@ -300,10 +296,8 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
 
-  WiFi.mode(WIFI_OFF);
-  btStop();
-  esp_wifi_stop();
-  esp_bt_controller_disable();
+  // the arduino core never brings up wifi or bluetooth unless asked, so there
+  // is nothing to shut down here
 
   setCpuFrequencyMhz(240);
 
