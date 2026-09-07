@@ -6,7 +6,10 @@
 #include "utils.h"
 
 // grid cell types
-enum class grid_cell_t { CELL_LIQUID, CELL_AIR, CELL_WALL };
+// backed by a byte rather than the default int: the solver and the grid to
+// particle transfer read this array constantly, so a quarter of the memory
+// traffic is worth having
+enum class grid_cell_t : uint8_t { CELL_LIQUID, CELL_AIR, CELL_WALL };
 
 class Grid {
  private:
@@ -44,7 +47,8 @@ class Grid {
   // weight accumulators used in particle to grid velocity transfer
   float* vx_weight_accumulator;  // weight accumulators for vx transfer
   float* vy_weight_accumulator;  // weight accumulators for vy transfer
-  grid_cell_t* cell_type;        // array of types of cell of grid
+  grid_cell_t* cell_type;           // array of types of cell of grid
+  grid_cell_t* cell_type_template;  // walls in place, everything else air, copied in each frame
 
   // particle spatial hash grid (for pushing particles apart)
   int p_num_x;               // number of cells in particle grid x
@@ -53,6 +57,7 @@ class Grid {
   int* num_cell_particles;   // count of particles per cell
   int* first_cell_particle;  // starting index for each cell in particle list
   int* cell_particle_ids;    // flat list of particle indices sorted by cell
+  int* particle_cell_ids;    // spatial hash cell of each particle, computed once per rebuild
 
   // particle density tracking (for drift compensation)
   float* particle_density;      // density of particles per cell

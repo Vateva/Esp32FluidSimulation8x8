@@ -19,6 +19,7 @@ Grid::Grid() {
   vx_weight_accumulator = new float[num_cells];
   vy_weight_accumulator = new float[num_cells];
   cell_type = new grid_cell_t[num_cells];
+  cell_type_template = new grid_cell_t[num_cells];
   // set to nullptr so we can check if they're valid before using
   particle_density = nullptr;
   particle_rest_density = 0.0f;
@@ -33,6 +34,7 @@ Grid::Grid() {
   num_cell_particles = nullptr;
   first_cell_particle = nullptr;
   cell_particle_ids = nullptr;
+  particle_cell_ids = nullptr;
   vx_stencils = nullptr;
   vy_stencils = nullptr;
 
@@ -70,23 +72,24 @@ void Grid::markCellWalls() {
   for (int i = 0; i < size_x; i++) {
     cell_type[i * size_y + (size_y - 1)] = grid_cell_t::CELL_WALL;
   }
+
+  // keep a pristine copy so each frame can reset to air with a single copy
+  // instead of walking every cell and testing it for being a wall
+  memcpy(cell_type_template, cell_type, num_cells * sizeof(grid_cell_t));
 }
 
 // save previous velocities to compute change in FLIP
 void Grid::savePreviousVelocities() {
-  for (int i = 0; i < num_cells; i++) {
-    grid_previous_vx[i] = grid_vx[i];
-    grid_previous_vy[i] = grid_vy[i];
-  }
+  memcpy(grid_previous_vx, grid_vx, num_cells * sizeof(float));
+  memcpy(grid_previous_vy, grid_vy, num_cells * sizeof(float));
 }
 
 void Grid::clearVelocitiesAndWeights() {
-  for (int i = 0; i < num_cells; i++) {
-    grid_vx[i] = 0.0f;
-    grid_vy[i] = 0.0f;
-    vx_weight_accumulator[i] = 0.0f;
-    vy_weight_accumulator[i] = 0.0f;
-  }
+  // 0.0f is all zero bits, so memset is a valid way to clear a float array
+  memset(grid_vx, 0, num_cells * sizeof(float));
+  memset(grid_vy, 0, num_cells * sizeof(float));
+  memset(vx_weight_accumulator, 0, num_cells * sizeof(float));
+  memset(vy_weight_accumulator, 0, num_cells * sizeof(float));
 }
 
 // clamps every particle back inside the walls and rebuilds the cell types in one
@@ -95,11 +98,7 @@ void Grid::clearVelocitiesAndWeights() {
 void Grid::handleCollisionsAndMarkLiquid(Particle* particles, int num_particles) {
   // reset all non wall cells to air and start a fresh liquid cell list
   num_liquid_cells = 0;
-  for (int i = 0; i < num_cells; i++) {
-    if (cell_type[i] != grid_cell_t::CELL_WALL) {
-      cell_type[i] = grid_cell_t::CELL_AIR;
-    }
-  }
+  memcpy(cell_type, cell_type_template, num_cells * sizeof(grid_cell_t));
 
   // boundaries: one cell inward from walls
   float min_x = cell_size + particle_radius;
@@ -458,6 +457,7 @@ void Grid::initParticleBuffers(int max_particles, float p_radius) {
   num_cell_particles = new int[p_num_cells];
   first_cell_particle = new int[p_num_cells + 1];  // +1 for guard element
   cell_particle_ids = new int[max_particles];
+  particle_cell_ids = new int[max_particles];
 
   // allocate particle density array (same size as velocity grid)
   particle_density = new float[num_cells];
@@ -477,19 +477,20 @@ void Grid::pushParticlesApart(Particle* particles, int num_particles, int num_it
 
   // *** step 1: count particles per cell ***
 
-  for (int i = 0; i < p_num_cells; i++) {
-    num_cell_particles[i] = 0;
-  }
+  memset(num_cell_particles, 0, p_num_cells * sizeof(int));
 
   for (int i = 0; i < num_particles; i++) {
     float x = particles[i].x_pos;
     float y = particles[i].y_pos;
 
-    // find which cell this particle belongs to in the spatial hash grid
+    // find which cell this particle belongs to in the spatial hash grid.
+    // cached because step 3 needs the same value and positions do not move
+    // in between
     int xi = utils::clamp((int)(x * p_inv_spacing), 0, p_num_x - 1);
     int yi = utils::clamp((int)(y * p_inv_spacing), 0, p_num_y - 1);
     int cell_nr = xi * p_num_y + yi;
 
+    particle_cell_ids[i] = cell_nr;
     num_cell_particles[cell_nr]++;
   }
 
@@ -507,12 +508,7 @@ void Grid::pushParticlesApart(Particle* particles, int num_particles, int num_it
   // *** step 3: fill particles into cells (backwards) ***
 
   for (int i = 0; i < num_particles; i++) {
-    float x = particles[i].x_pos;
-    float y = particles[i].y_pos;
-
-    int xi = utils::clamp((int)(x * p_inv_spacing), 0, p_num_x - 1);
-    int yi = utils::clamp((int)(y * p_inv_spacing), 0, p_num_y - 1);
-    int cell_nr = xi * p_num_y + yi;
+    int cell_nr = particle_cell_ids[i];
 
     // decrement first pointer and store particle id there
     first_cell_particle[cell_nr]--;
