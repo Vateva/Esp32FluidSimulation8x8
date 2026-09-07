@@ -31,24 +31,31 @@ bool initQMI8658() {
 }
 
 // read accelerometer data in g's (1g = 9.81 m/s^2)
-void readQMI8658Accel(float* x, float* y, float* z) {
+// returns false if the transfer came up short so the caller can keep its last
+// good reading. leaving the outputs untouched matters: they are uninitialized
+// stack floats at the call site and feeding garbage into gravity wrecks a frame
+bool readQMI8658Accel(float* x, float* y, float* z) {
   Wire.beginTransmission(QMI8658_ADDR);
   Wire.write(QMI8658_ACC_X_L);
   Wire.endTransmission(false);
   Wire.requestFrom(QMI8658_ADDR, 6);
 
-  if (Wire.available() >= 6) {
-    // read 16-bit values for each axis (little endian)
-    int16_t rawX = Wire.read() | (Wire.read() << 8);
-    int16_t rawY = Wire.read() | (Wire.read() << 8);
-    int16_t rawZ = Wire.read() | (Wire.read() << 8);
-
-    // convert raw values to g's
-    // for 4g range: sensitivity is 8192 LSB/g
-    *x = rawX / 8192.0;
-    *y = rawY / 8192.0;
-    *z = rawZ / 8192.0;
+  if (Wire.available() < 6) {
+    return false;
   }
+
+  // read 16-bit values for each axis (little endian)
+  int16_t rawX = Wire.read() | (Wire.read() << 8);
+  int16_t rawY = Wire.read() | (Wire.read() << 8);
+  int16_t rawZ = Wire.read() | (Wire.read() << 8);
+
+  // convert raw values to g's
+  // for 4g range: sensitivity is 8192 LSB/g
+  *x = rawX / 8192.0f;
+  *y = rawY / 8192.0f;
+  *z = rawZ / 8192.0f;
+
+  return true;
 }
 
 // write value to sensor register

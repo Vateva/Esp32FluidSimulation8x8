@@ -1,6 +1,8 @@
 #ifndef UTILS_H
 #define UTILS_H
 
+#include <string.h>
+
 #include "config.h"
 
 namespace utils {
@@ -19,24 +21,28 @@ inline int __attribute__((always_inline)) clamp(int value, int min_val, int max_
 
 // quake III fast inverse square root algorithm
 // inlined for performance
+// the bit twiddling goes through memcpy rather than a pointer cast: casting a
+// float* to an int* breaks strict aliasing and -O3 is free to miscompile it.
+// gcc folds these memcpys away, so this costs nothing
 inline float __attribute__((always_inline)) fastInvSqrt(float number) {
-  long i;
-  float x2, y;
   const float threehalfs = 1.5F;
+  float half_number = number * 0.5F;
+  int32_t bits;
+  float result;
 
-  x2 = number * 0.5F;
-  y = number;
-  i = *(long*)&y;                       // treat float bits directly as an integer to allow bit manipulation
-  i = 0x5f3759df - (i >> 1);            // generate initial approximation using the magic number constant
-  y = *(float*)&i;                      // convert the integer bits back into a floating point number
-  y = y * (threehalfs - (x2 * y * y));  // perform one iteration of newton's method to improve precision
+  memcpy(&bits, &number, sizeof(bits));  // reinterpret the float bits as an integer
+  bits = 0x5f3759df - (bits >> 1);       // generate initial approximation using the magic number constant
+  memcpy(&result, &bits, sizeof(result));
 
-  return y;
+  result = result * (threehalfs - (half_number * result * result));  // one newton iteration to improve precision
+
+  return result;
 }
 
 // qmi8658 sensor functions
 bool initQMI8658();
-void readQMI8658Accel(float* x, float* y, float* z);
+// returns false when the i2c read comes up short, leaving the outputs untouched
+bool readQMI8658Accel(float* x, float* y, float* z);
 void writeRegister(uint8_t reg, uint8_t value);
 uint8_t readRegister(uint8_t reg);
 

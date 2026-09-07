@@ -574,30 +574,41 @@ void Grid::handleParticleCollision(Particle* particle) {
   float vy = particle->vy;
 
   // bounce off the wall with RESTITUTION_FACTOR * velocity
-  // FRICTIONJ_FACTOR slows particles in direction of wall
+  // FRICTION_FACTOR slows particles in direction of wall
+  // the velocity is only reflected when it actually points into the wall.
+  // pushParticlesApart can shove a particle past the boundary while its velocity
+  // already points back inward, and reflecting that would aim it at the wall again
 
   // check left wall
   if (x < min_x) {
     x = min_x;
-    vx = -vx * RESTITUTION_FACTOR;  // bounce instead of stick
-    vy = vy * FRICTION_FACTOR;      // apply friction to sliding
+    if (vx < 0.0f) {
+      vx = -vx * RESTITUTION_FACTOR;  // bounce instead of stick
+    }
+    vy = vy * FRICTION_FACTOR;  // apply friction to sliding
   }
   // check right wall
   if (x > max_x) {
     x = max_x;
-    vx = -vx * RESTITUTION_FACTOR;
+    if (vx > 0.0f) {
+      vx = -vx * RESTITUTION_FACTOR;
+    }
     vy = vy * FRICTION_FACTOR;
   }
   // check bottom wall
   if (y < min_y) {
     y = min_y;
-    vy = -vy * RESTITUTION_FACTOR;
+    if (vy < 0.0f) {
+      vy = -vy * RESTITUTION_FACTOR;
+    }
     vx = vx * FRICTION_FACTOR;
   }
   // check top wall
   if (y > max_y) {
     y = max_y;
-    vy = -vy * RESTITUTION_FACTOR;
+    if (vy > 0.0f) {
+      vy = -vy * RESTITUTION_FACTOR;
+    }
     vx = vx * FRICTION_FACTOR;
   }
 

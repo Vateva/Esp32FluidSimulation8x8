@@ -84,7 +84,7 @@ void initializeParticles() {
   for (int j = 0; j < particles_per_col && particle_index < NUM_PARTICLES; j++) {
     for (int i = 0; i < particles_per_row && particle_index < NUM_PARTICLES; i++) {
       // hexagonal packing: offset every other row by half dx
-      float offset = (j % 2 == 0) ? 0.0f : particleRadius;
+      float offset = (j % 2 == 0) ? 0.0f : 0.5f * dx;
 
       particles[particle_index].x_pos = (start_x + i * dx + offset);
       particles[particle_index].y_pos = (start_y + j * dy);
@@ -94,14 +94,23 @@ void initializeParticles() {
     }
   }
 
-  // if we didn't fill all particles, set remaining to a safe position
-  // (this shouldn't happen with proper NUM_PARTICLES but just in case)
+  // if the lattice didn't fill every slot, spread the leftovers on a fine sub
+  // lattice. they must not share a position: pushParticlesApart skips zero
+  // distance pairs and coincident particles always sample identical grid
+  // velocities, so a stack of them would stay fused forever
+  int leftover_columns = (int)(available_width / (0.5f * particleRadius));
+  if (leftover_columns < 1) {
+    leftover_columns = 1;
+  }
+
+  int leftover_index = 0;
   while (particle_index < NUM_PARTICLES) {
-    particles[particle_index].x_pos = (start_x);
-    particles[particle_index].y_pos = (start_y);
+    particles[particle_index].x_pos = start_x + (leftover_index % leftover_columns) * 0.5f * particleRadius;
+    particles[particle_index].y_pos = start_y + (leftover_index / leftover_columns) * 0.5f * particleRadius;
     particles[particle_index].vx = (0.0f);
     particles[particle_index].vy = (0.0f);
     particle_index++;
+    leftover_index++;
   }
 
   Serial.print("Particle radius: ");
@@ -191,7 +200,12 @@ void visualizeParticles() {
 // read accelerometer and update gravity direction
 void updateGravityFromSensor() {
   float accelX, accelY, accelZ;
-  utils::readQMI8658Accel(&accelX, &accelY, &accelZ);
+
+  // a short i2c read leaves these uninitialized, so keep the previous gravity
+  // rather than flinging every particle with whatever was on the stack
+  if (!utils::readQMI8658Accel(&accelX, &accelY, &accelZ)) {
+    return;
+  }
 
   // mappings based on your device orientation
   gravityX = -accelY * GRAVITY_MAGNITUDE;
