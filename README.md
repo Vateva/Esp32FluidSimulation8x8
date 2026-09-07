@@ -106,13 +106,13 @@ Iterative pressure projection using Gauss-Seidel with successive over-relaxation
 Nine-stage FLIP cycle executed each frame:
 1. **Integration:** apply gravity, update positions based on velocity
 2. **Separation:** push overlapping particles apart (2 iterations, spatial hash grid)
-3. **Collision:** clamp particles inside boundaries with restitution/friction
-4. **Grid Preparation:** reset cell types, mark liquid cells, save previous velocities
-5. **Particle → Grid Transfer:** scatter particle velocities to grid using bilinear weights
+3. **Collision & Classification:** clamp particles inside boundaries with restitution/friction, then mark the cells they land in as liquid (one fused pass, since collisions never read cell types)
+4. **Grid Preparation:** save previous velocities, zero velocities and weight accumulators
+5. **Particle → Grid Transfer:** scatter particle velocities to grid using bilinear weights, caching each particle's 4-point stencil
 6. **Normalization:** divide accumulated velocities by weights, restore wall velocities
 7. **Density Calculation:** compute particle density per cell for drift compensation
 8. **Incompressibility Solve:** iteratively adjust velocities to minimize divergence
-9. **Grid → Particle Transfer:** interpolate corrected velocities back to particles with FLIP/PIC blending
+9. **Grid → Particle Transfer:** interpolate corrected velocities back to particles with FLIP/PIC blending, reusing the stencils cached in stage 5 (particles do not move in between, so the weights are identical)
 
 ### Spatial Hash Grid
 Efficient particle separation using uniform grid acceleration structure:
@@ -178,10 +178,11 @@ Real-time gravity direction from QMI8658 6-axis IMU:
 - **Particle Count:** 400 active particles
 - **Frame Interval:** 23ms target (43.5 fps)
 - **Measured Compute Headroom:** 8.16ms total frame time (~122.5 fps theoretical max)
-- **Frame Breakdown:**
+- **Frame Breakdown** (measured on hardware *before* the optimization pass described
+  below; the stage names match the serial report, which now prints on one line):
   - Integration: ~0.02ms
   - Separation: ~2.40ms
-  - Collision: ~0.11ms
+  - Classify: ~0.11ms
   - Grid Prep: ~0.18ms
   - P->G Transfer: ~0.55ms
   - Density: ~0.21ms
@@ -190,14 +191,23 @@ Real-time gravity direction from QMI8658 6-axis IMU:
   - Visualization: ~2.16ms
   - **Total:** ~8.16ms per frame
 
+Since those numbers were taken, the grid to particle transfer was changed to reuse
+the stencils computed by the particle to grid pass, and the solver's per cell wall
+coefficients were hoisted out of its iteration loop. On an x86 host build the whole
+step runs 13.5% faster; the on-device breakdown has not been re-measured. Note that
+`matrix.show()` blocks for the full ~1.9ms WS2812 transmission, which dominates the
+visualization stage and is not addressed by any of that work.
+
 ### Memory Usage
 - **Particle Array:** 400 * 16 bytes = 6.4 KB
 - **Grid Velocities:** 4 * 400 * 4 bytes = 6.4 KB (current + previous)
 - **Weight Accumulators:** 2 * 400 * 4 bytes = 3.2 KB
-- **Cell Types:** 400 cells
-- **Spatial Hash:** ~9 KB (particle bucketing)
+- **Cell Types:** 400 bytes, plus a 400 byte pristine template copied in each frame
+- **Spatial Hash:** ~9 KB (particle bucketing) + 1.6 KB cached per-particle cell ids
 - **Density Array:** 400 * 4 bytes = 1.6 KB
 - **Liquid Cell List:** 400 * 4 bytes = 1.6 KB
+- **Solver Cells:** 400 * 24 bytes = 9.6 KB (precomputed per-cell coefficients)
+- **Transfer Stencils:** 2 * 400 * 20 bytes = 16 KB (shared between the two transfer passes)
 - **Total:** ~30 KB for the main simulation arrays
 
 ### Compiler Optimizations
