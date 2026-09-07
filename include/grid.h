@@ -10,6 +10,16 @@ enum class grid_cell_t { CELL_LIQUID, CELL_AIR, CELL_WALL };
 
 class Grid {
  private:
+  // the four cell bilinear stencil for one staggered velocity sample. only the
+  // bottom left index is stored, the other three are one step right, up, or both
+  struct TransferStencil {
+    int base_index;
+    float weight_00;  // bottom left
+    float weight_10;  // bottom right
+    float weight_11;  // top right
+    float weight_01;  // top left
+  };
+
   int size_x, size_y;   // size x * y
   int num_cells;        // total number of cells
   float cell_size;      // physical size of one grid cell
@@ -38,27 +48,37 @@ class Grid {
   float particle_radius;        // radius of particles
   int* liquid_cell_ids;         // compact list of liquid cells for solver iteration
   int num_liquid_cells;
+
+  // bilinear stencils cached by the particle to grid transfer. particles do not
+  // move between that pass and the grid to particle pass, so the stencils are
+  // identical and the second pass reuses them instead of recomputing
+  TransferStencil* vx_stencils;
+  TransferStencil* vy_stencils;
+
+  TransferStencil computeTransferStencil(float pos_x, float pos_y) const;
+  float sampleComponentToParticle(const TransferStencil& stencil, const float* grid_velocity,
+                                  const float* grid_previous_velocity, int neighbor_offset,
+                                  float particle_velocity) const;
+
  public:
   Grid();
 
   void markCellWalls();
-  void markCellWithLiquid(Particle* particle);
   void savePreviousVelocities();
   void clearVelocitiesAndWeights();
-  void resetCellTypesToAir();
-  void initParticleSpatialHash(int max_particles, float particle_radius);
+  void initParticleBuffers(int max_particles, float particle_radius);
   void pushParticlesApart(Particle* particles, int num_particles, int num_iterations);
   void updateParticleDensity(Particle* particles, int num_particles);
 
-  void transferVelocityfromParticleToGrid(Particle* particle);
+  void handleCollisionsAndMarkLiquid(Particle* particles, int num_particles);
+
+  void transferVelocitiesToGrid(Particle* particles, int num_particles);
   void normalizeGridVelocities();
   void restoreSolidCellVelocities();
 
   void forcingIncompressibility();
 
-  void transferVelocityfromGridToParticle(Particle* particle);
-
-  void handleParticleCollision(Particle* particle);
+  void transferVelocitiesToParticles(Particle* particles, int num_particles);
 };
 
 #endif

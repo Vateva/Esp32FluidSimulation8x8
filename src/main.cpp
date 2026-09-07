@@ -30,8 +30,8 @@ float ledNextIntensity[NUM_LEDS] = {0.0f};
 // --- Profiling Variables (Time in milliseconds) ---
 float t_integrate = 0;  // Movement & Gravity
 float t_push = 0;       // Particle Separation (Heavy)
-float t_collision = 0;  // Wall handling
-float t_grid_prep = 0;  // Resetting/Clearing grid
+float t_classify = 0;   // Wall handling + cell types
+float t_grid_prep = 0;  // Saving/Clearing grid
 float t_p2g = 0;        // Particle -> Grid Transfer
 float t_density = 0;    // Density calculation
 float t_solve = 0;      // Incompressibility (Heavy)
@@ -225,20 +225,12 @@ void runFLIPStep() {
   grid.pushParticlesApart(particles, NUM_PARTICLES, 2);  // 2 iterations
   unsigned long t2 = micros();
 
-  // ===== STEP 3: HANDLE WALL COLLISIONS =====
-  // clamp particles inside boundaries before transferring to grid
-  for (int i = 0; i < NUM_PARTICLES; i++) {
-    grid.handleParticleCollision(&particles[i]);
-  }
+  // ===== STEP 3-4: WALL COLLISIONS & CLASSIFY =====
+  // clamp particles inside boundaries, then mark the cells they land in as liquid
+  grid.handleCollisionsAndMarkLiquid(particles, NUM_PARTICLES);
   unsigned long t3 = micros();
 
-  // ===== STEP 4-6: CLASSIFY & CLEAR =====
-  // reset non-wall cells to air, then mark cells containing particles as liquid
-  grid.resetCellTypesToAir();
-  for (int i = 0; i < NUM_PARTICLES; i++) {
-    grid.markCellWithLiquid(&particles[i]);
-  }
-
+  // ===== STEP 5-6: PREPARE GRID =====
   // store current grid velocities before modification (used to restoreSolidCellVelocities)
   grid.savePreviousVelocities();
 
@@ -248,9 +240,7 @@ void runFLIPStep() {
 
   // ===== STEP 7-9: TRANSFER P->G & NORMALIZE =====
   // each particle scatters its velocity to nearby grid points
-  for (int i = 0; i < NUM_PARTICLES; i++) {
-    grid.transferVelocityfromParticleToGrid(&particles[i]);
-  }
+  grid.transferVelocitiesToGrid(particles, NUM_PARTICLES);
 
   // divide accumulated velocities by accumulated weights
   grid.normalizeGridVelocities();
@@ -275,15 +265,13 @@ void runFLIPStep() {
 
   // ===== STEP 13: TRANSFER VELOCITIES FROM GRID TO PARTICLES =====
   // interpolate corrected grid velocities back to particles
-  for (int i = 0; i < NUM_PARTICLES; i++) {
-    grid.transferVelocityfromGridToParticle(&particles[i]);
-  }
+  grid.transferVelocitiesToParticles(particles, NUM_PARTICLES);
   unsigned long t8 = micros();
 
   // Convert micros to milliseconds for display
   t_integrate = (t1 - t0) / 1000.0f;
   t_push = (t2 - t1) / 1000.0f;
-  t_collision = (t3 - t2) / 1000.0f;
+  t_classify = (t3 - t2) / 1000.0f;
   t_grid_prep = (t4 - t3) / 1000.0f;
   t_p2g = (t5 - t4) / 1000.0f;
   t_density = (t6 - t5) / 1000.0f;
@@ -347,11 +335,11 @@ void setup() {
   Serial.print(NUM_PARTICLES);
   Serial.println(" particles");
 
-  // initialize spatial hash grid for particle separation
-  // this allocates memory for pushParticlesApart() and updateParticleDensity()
+  // allocate the per particle grid buffers: spatial hash, density and the
+  // cached transfer stencils
   // must be called after particleRadius is calculated in initializeParticles()
-  Serial.println("Initializing spatial hash grid...");
-  grid.initParticleSpatialHash(NUM_PARTICLES, particleRadius);
+  Serial.println("Initializing particle buffers...");
+  grid.initParticleBuffers(NUM_PARTICLES, particleRadius);
 
   // initialize grid boundaries (walls) safely after boot
   grid.markCellWalls();
@@ -415,7 +403,7 @@ void loop() {
     // print debug info every second
     static unsigned long lastPrintTime = 0;
     if (currentTime - lastPrintTime > 1000) {
-      float total_ms = t_integrate + t_push + t_collision + t_grid_prep + t_p2g + t_density + t_solve + t_g2p + t_vis;
+      float total_ms = t_integrate + t_push + t_classify + t_grid_prep + t_p2g + t_density + t_solve + t_g2p + t_vis;
       float max_fps = 1000.0f / total_ms;  // Theoretical max FPS based on calc time
 
       Serial.println("\n--- Performance Stats ---");
@@ -423,7 +411,7 @@ void loop() {
       Serial.println("Breakdown:");
       Serial.printf("  1. Integrate: %.2f ms\n", t_integrate);
       Serial.printf("  2. Separation:%.2f ms\n", t_push);
-      Serial.printf("  3. Collision: %.2f ms\n", t_collision);
+      Serial.printf("  3. Classify:  %.2f ms\n", t_classify);
       Serial.printf("  4. Grid Prep: %.2f ms\n", t_grid_prep);
       Serial.printf("  5. P -> G:    %.2f ms\n", t_p2g);
       Serial.printf("  6. Density:   %.2f ms\n", t_density);

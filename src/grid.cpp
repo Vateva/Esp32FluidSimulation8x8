@@ -31,6 +31,8 @@ Grid::Grid() {
   num_cell_particles = nullptr;
   first_cell_particle = nullptr;
   cell_particle_ids = nullptr;
+  vx_stencils = nullptr;
+  vy_stencils = nullptr;
 
   // initialize velocities to zero
   for (int i = 0; i < num_cells; i++) {
@@ -68,25 +70,6 @@ void Grid::markCellWalls() {
   }
 }
 
-void Grid::markCellWithLiquid(Particle* particle) {
-  float particle_pos_x = particle->x_pos;
-  float particle_pos_y = particle->y_pos;
-
-  // determine which cell contains this particle
-  int cell_i = particle_pos_x * inv_cell_size;
-  int cell_j = particle_pos_y * inv_cell_size;
-
-  // clamp to valid interior range away from walls
-  cell_i = utils::clamp(cell_i, 1, size_x - 2);
-  cell_j = utils::clamp(cell_j, 1, size_y - 2);
-
-  int cell_1d_index = cell_i * size_y + cell_j;
-  if (cell_type[cell_1d_index] == grid_cell_t::CELL_AIR) {
-    liquid_cell_ids[num_liquid_cells++] = cell_1d_index;
-  }
-  cell_type[cell_1d_index] = grid_cell_t::CELL_LIQUID;
-}
-
 // save previous velocities to compute change in FLIP
 void Grid::savePreviousVelocities() {
   for (int i = 0; i < num_cells; i++) {
@@ -104,12 +87,83 @@ void Grid::clearVelocitiesAndWeights() {
   }
 }
 
-void Grid::resetCellTypesToAir() {
+// clamps every particle back inside the walls and rebuilds the cell types in one
+// pass. collisions never read cell types and marking only reads the particle's
+// own position, so the two loops fuse without changing anything
+void Grid::handleCollisionsAndMarkLiquid(Particle* particles, int num_particles) {
+  // reset all non wall cells to air and start a fresh liquid cell list
   num_liquid_cells = 0;
   for (int i = 0; i < num_cells; i++) {
     if (cell_type[i] != grid_cell_t::CELL_WALL) {
       cell_type[i] = grid_cell_t::CELL_AIR;
     }
+  }
+
+  // boundaries: one cell inward from walls
+  float min_x = cell_size + particle_radius;
+  float max_x = (size_x - 1) * cell_size - particle_radius;
+  float min_y = cell_size + particle_radius;
+  float max_y = (size_y - 1) * cell_size - particle_radius;
+
+  for (int i = 0; i < num_particles; i++) {
+    float x = particles[i].x_pos;
+    float y = particles[i].y_pos;
+    float vx = particles[i].vx;
+    float vy = particles[i].vy;
+
+    // bounce off the wall with RESTITUTION_FACTOR * velocity
+    // FRICTION_FACTOR slows particles in direction of wall
+    // the velocity is only reflected when it actually points into the wall.
+    // pushParticlesApart can shove a particle past the boundary while its velocity
+    // already points back inward, and reflecting that would aim it at the wall again
+
+    // check left wall
+    if (x < min_x) {
+      x = min_x;
+      if (vx < 0.0f) {
+        vx = -vx * RESTITUTION_FACTOR;  // bounce instead of stick
+      }
+      vy = vy * FRICTION_FACTOR;  // apply friction to sliding
+    }
+    // check right wall
+    if (x > max_x) {
+      x = max_x;
+      if (vx > 0.0f) {
+        vx = -vx * RESTITUTION_FACTOR;
+      }
+      vy = vy * FRICTION_FACTOR;
+    }
+    // check bottom wall
+    if (y < min_y) {
+      y = min_y;
+      if (vy < 0.0f) {
+        vy = -vy * RESTITUTION_FACTOR;
+      }
+      vx = vx * FRICTION_FACTOR;
+    }
+    // check top wall
+    if (y > max_y) {
+      y = max_y;
+      if (vy > 0.0f) {
+        vy = -vy * RESTITUTION_FACTOR;
+      }
+      vx = vx * FRICTION_FACTOR;
+    }
+
+    particles[i].x_pos = x;
+    particles[i].y_pos = y;
+    particles[i].vx = vx;
+    particles[i].vy = vy;
+
+    // mark the cell holding this particle as liquid, clamped to the interior
+    int cell_i = utils::clamp((int)(x * inv_cell_size), 1, size_x - 2);
+    int cell_j = utils::clamp((int)(y * inv_cell_size), 1, size_y - 2);
+
+    int cell_1d_index = cell_i * size_y + cell_j;
+    if (cell_type[cell_1d_index] == grid_cell_t::CELL_AIR) {
+      liquid_cell_ids[num_liquid_cells++] = cell_1d_index;
+    }
+    cell_type[cell_1d_index] = grid_cell_t::CELL_LIQUID;
   }
 }
 
@@ -142,138 +196,86 @@ void Grid::restoreSolidCellVelocities() {
     }
   }
 }
-void Grid::transferVelocityfromParticleToGrid(Particle* particle) {
-  // read particle data once to avoid repeated pointer dereferences
-  float px = particle->x_pos;
-  float py = particle->y_pos;
-  float p_vx = particle->vx;
-  float p_vy = particle->vy;
 
-  // precompute values used by both vx and vy interpolation
+// computes the four cell bilinear stencil for one staggered velocity sample.
+// pos_x/pos_y must already be shifted into that velocity component coordinates
+inline Grid::TransferStencil Grid::computeTransferStencil(float pos_x, float pos_y) const {
+  // clamp sample position to safe range (one cell away from boundaries)
+  pos_x = utils::clamp(pos_x, cell_size, (size_x - 1) * cell_size);
+  pos_y = utils::clamp(pos_y, cell_size, (size_y - 1) * cell_size);
+
+  // determine which cell of the staggered velocity grid, clamped so that
+  // stepping one cell right or up never leaves the array
+  int cell_i = utils::clamp((int)(pos_x * inv_cell_size), 0, size_x - 2);
+  int cell_j = utils::clamp((int)(pos_y * inv_cell_size), 0, size_y - 2);
+
+  // normalized position inside that cell
+  float tx = (pos_x - cell_i * cell_size) * inv_cell_size;
+  float ty = (pos_y - cell_j * cell_size) * inv_cell_size;
+  float sx = 1.0f - tx;
+  float sy = 1.0f - ty;
+
+  TransferStencil stencil;
+  stencil.base_index = cell_i * size_y + cell_j;
+  stencil.weight_00 = sx * sy;
+  stencil.weight_10 = tx * sy;
+  stencil.weight_11 = tx * ty;
+  stencil.weight_01 = sx * ty;
+
+  return stencil;
+}
+
+// scatters every particle velocity onto the staggered grid and caches the
+// stencils so transferVelocitiesToParticles can reuse them
+void Grid::transferVelocitiesToGrid(Particle* particles, int num_particles) {
   float half_cell = cell_size * 0.5f;
-  float min_pos = cell_size;
-  float max_pos_x = (size_x - 1) * cell_size;
-  float max_pos_y = (size_y - 1) * cell_size;
-  int max_cell_i = size_x - 2;
-  int max_cell_j = size_y - 2;
 
-  //***** vx transfer from particle to grid *****
+  for (int i = 0; i < num_particles; i++) {
+    float px = particles[i].x_pos;
+    float py = particles[i].y_pos;
+    float p_vx = particles[i].vx;
+    float p_vy = particles[i].vy;
 
-  // determine offsets based on which velocity component we are interpolating
-  // particle positions are shifted since velocities are in the center of sides of cell
-  // doing this we transform from the cells grid to the grid formed by
-  // the points where the vx velocities are (center of the vertical sides of the cells)
-  // for vx: offset_x = 0, offset_y = half_cell
+    // vx samples live at the centers of the vertical cell faces, so shift the
+    // particle down half a cell to land in their coordinate system
+    TransferStencil vx_stencil = computeTransferStencil(px, py - half_cell);
+    vx_stencils[i] = vx_stencil;
 
-  // shift particle position into the velocity components coordinate system
-  float vx_particle_pos_x = px;
-  float vx_particle_pos_y = py - half_cell;
+    int vx_index_00 = vx_stencil.base_index;
+    int vx_index_10 = vx_index_00 + size_y;
+    int vx_index_11 = vx_index_00 + size_y + 1;
+    int vx_index_01 = vx_index_00 + 1;
 
-  // clamp particle position to safe range (one cell away from boundaries)
-  vx_particle_pos_x = utils::clamp(vx_particle_pos_x, min_pos, max_pos_x);
-  vx_particle_pos_y = utils::clamp(vx_particle_pos_y, min_pos, max_pos_y);
+    grid_vx[vx_index_00] += vx_stencil.weight_00 * p_vx;
+    grid_vx[vx_index_10] += vx_stencil.weight_10 * p_vx;
+    grid_vx[vx_index_11] += vx_stencil.weight_11 * p_vx;
+    grid_vx[vx_index_01] += vx_stencil.weight_01 * p_vx;
 
-  // determine which cell (within the staggered velocity grid)
-  int vx_velocities_grid_cell_i = (int)(vx_particle_pos_x * inv_cell_size);
-  int vx_velocities_grid_cell_j = (int)(vx_particle_pos_y * inv_cell_size);
+    vx_weight_accumulator[vx_index_00] += vx_stencil.weight_00;
+    vx_weight_accumulator[vx_index_10] += vx_stencil.weight_10;
+    vx_weight_accumulator[vx_index_11] += vx_stencil.weight_11;
+    vx_weight_accumulator[vx_index_01] += vx_stencil.weight_01;
 
-  // clamp cell indices so +1 never exceeds bounds
-  vx_velocities_grid_cell_i = utils::clamp(vx_velocities_grid_cell_i, 0, max_cell_i);
-  vx_velocities_grid_cell_j = utils::clamp(vx_velocities_grid_cell_j, 0, max_cell_j);
+    // vy samples live at the centers of the horizontal cell faces, so shift the
+    // particle left half a cell instead
+    TransferStencil vy_stencil = computeTransferStencil(px - half_cell, py);
+    vy_stencils[i] = vy_stencil;
 
-  // calculate where inside the cell the particle is
-  float vx_delta_x = vx_particle_pos_x - vx_velocities_grid_cell_i * cell_size;
-  float vx_delta_y = vx_particle_pos_y - vx_velocities_grid_cell_j * cell_size;
+    int vy_index_00 = vy_stencil.base_index;
+    int vy_index_10 = vy_index_00 + size_y;
+    int vy_index_11 = vy_index_00 + size_y + 1;
+    int vy_index_01 = vy_index_00 + 1;
 
-  // precompute normalized weights to avoid redundant calculations
-  float vx_tx = vx_delta_x * inv_cell_size;
-  float vx_ty = vx_delta_y * inv_cell_size;
-  float vx_sx = 1.0f - vx_tx;
-  float vx_sy = 1.0f - vx_ty;
+    grid_vy[vy_index_00] += vy_stencil.weight_00 * p_vy;
+    grid_vy[vy_index_10] += vy_stencil.weight_10 * p_vy;
+    grid_vy[vy_index_11] += vy_stencil.weight_11 * p_vy;
+    grid_vy[vy_index_01] += vy_stencil.weight_01 * p_vy;
 
-  // calculate weights
-  float vx_weight1 = vx_sx * vx_sy;  // weight for bottom left
-  float vx_weight2 = vx_tx * vx_sy;  // weight for bottom right
-  float vx_weight3 = vx_tx * vx_ty;  // weight for top right
-  float vx_weight4 = vx_sx * vx_ty;  // weight for top left
-
-  // find the index of the four grid corners in the 1d array
-  int vx_base_index = vx_velocities_grid_cell_i * size_y + vx_velocities_grid_cell_j;
-  int vx_index_00 = vx_base_index;               // bottom left
-  int vx_index_10 = vx_base_index + size_y;      // bottom right
-  int vx_index_11 = vx_base_index + size_y + 1;  // top right
-  int vx_index_01 = vx_base_index + 1;           // top left
-
-  // add particle velocity * weight to each corner
-  grid_vx[vx_index_00] += vx_weight1 * p_vx;
-  grid_vx[vx_index_10] += vx_weight2 * p_vx;
-  grid_vx[vx_index_11] += vx_weight3 * p_vx;
-  grid_vx[vx_index_01] += vx_weight4 * p_vx;
-
-  // add each corner weight to each corner weight accumulator
-  vx_weight_accumulator[vx_index_00] += vx_weight1;
-  vx_weight_accumulator[vx_index_10] += vx_weight2;
-  vx_weight_accumulator[vx_index_11] += vx_weight3;
-  vx_weight_accumulator[vx_index_01] += vx_weight4;
-
-  //***** vy transfer from particle to grid *****
-
-  // determine offsets based on which velocity component we are interpolating
-  // particle positions are shifted since velocities are in the center of sides of cell
-  // doing this we transform from the cells grid to the grid formed by
-  // the points where the vy velocities are (center of the horizontal sides of the cells)
-  // for vy: offset_x = half_cell, offset_y = 0
-
-  // shift particle position into the velocity components coordinate system
-  float vy_particle_pos_x = px - half_cell;
-  float vy_particle_pos_y = py;
-
-  // clamp particle position to safe range (one cell away from boundaries)
-  vy_particle_pos_x = utils::clamp(vy_particle_pos_x, min_pos, max_pos_x);
-  vy_particle_pos_y = utils::clamp(vy_particle_pos_y, min_pos, max_pos_y);
-
-  // determine which cell (within the staggered velocity grid)
-  int vy_velocities_grid_cell_i = (int)(vy_particle_pos_x * inv_cell_size);
-  int vy_velocities_grid_cell_j = (int)(vy_particle_pos_y * inv_cell_size);
-
-  // clamp cell indices so +1 never exceeds bounds
-  vy_velocities_grid_cell_i = utils::clamp(vy_velocities_grid_cell_i, 0, max_cell_i);
-  vy_velocities_grid_cell_j = utils::clamp(vy_velocities_grid_cell_j, 0, max_cell_j);
-
-  // calculate where inside the cell the particle is
-  float vy_delta_x = vy_particle_pos_x - vy_velocities_grid_cell_i * cell_size;
-  float vy_delta_y = vy_particle_pos_y - vy_velocities_grid_cell_j * cell_size;
-
-  // precompute normalized weights to avoid redundant calculations
-  float vy_tx = vy_delta_x * inv_cell_size;
-  float vy_ty = vy_delta_y * inv_cell_size;
-  float vy_sx = 1.0f - vy_tx;
-  float vy_sy = 1.0f - vy_ty;
-
-  // calculate weights
-  float vy_weight1 = vy_sx * vy_sy;  // weight for bottom left
-  float vy_weight2 = vy_tx * vy_sy;  // weight for bottom right
-  float vy_weight3 = vy_tx * vy_ty;  // weight for top right
-  float vy_weight4 = vy_sx * vy_ty;  // weight for top left
-
-  // find the index of the four grid corners in the 1d array
-  int vy_base_index = vy_velocities_grid_cell_i * size_y + vy_velocities_grid_cell_j;
-  int vy_index_00 = vy_base_index;               // bottom left
-  int vy_index_10 = vy_base_index + size_y;      // bottom right
-  int vy_index_11 = vy_base_index + size_y + 1;  // top right
-  int vy_index_01 = vy_base_index + 1;           // top left
-
-  // add particle velocity * weight to each corner
-  grid_vy[vy_index_00] += vy_weight1 * p_vy;
-  grid_vy[vy_index_10] += vy_weight2 * p_vy;
-  grid_vy[vy_index_11] += vy_weight3 * p_vy;
-  grid_vy[vy_index_01] += vy_weight4 * p_vy;
-
-  // add each corner weight to each corner weight accumulator
-  vy_weight_accumulator[vy_index_00] += vy_weight1;
-  vy_weight_accumulator[vy_index_10] += vy_weight2;
-  vy_weight_accumulator[vy_index_11] += vy_weight3;
-  vy_weight_accumulator[vy_index_01] += vy_weight4;
+    vy_weight_accumulator[vy_index_00] += vy_stencil.weight_00;
+    vy_weight_accumulator[vy_index_10] += vy_stencil.weight_10;
+    vy_weight_accumulator[vy_index_11] += vy_stencil.weight_11;
+    vy_weight_accumulator[vy_index_01] += vy_stencil.weight_01;
+  }
 }
 
 // normalize cell corner velocities dividing by the weight accumualtor
@@ -347,279 +349,81 @@ void Grid::forcingIncompressibility() {
   }
 }
 
-void Grid::transferVelocityfromGridToParticle(Particle* particle) {
-  // read particle data once to avoid repeated pointer dereferences
-  float px = particle->x_pos;
-  float py = particle->y_pos;
+// interpolates one velocity component back to a particle and blends pic with flip.
+// neighbor_offset steps to the cell on the far side of the face the samples sit
+// on, used to reject samples that only ever touched air
+inline float Grid::sampleComponentToParticle(const TransferStencil& stencil, const float* grid_velocity,
+                                             const float* grid_previous_velocity, int neighbor_offset,
+                                             float particle_velocity) const {
+  int index_00 = stencil.base_index;
+  int index_10 = index_00 + size_y;
+  int index_11 = index_00 + size_y + 1;
+  int index_01 = index_00 + 1;
 
-  // precompute values used by both vx and vy interpolation
-  float half_cell = cell_size * 0.5f;
-  float min_pos = cell_size;
-  float max_pos_x = (size_x - 1) * cell_size;
-  float max_pos_y = (size_y - 1) * cell_size;
-  int max_cell_i = size_x - 2;
-  int max_cell_j = size_y - 2;
+  // a sample is valid if at least one of the two cells it borders is not air.
+  // if both are air then no fluid ever contributed to it
+  float valid_00 = (cell_type[index_00] != grid_cell_t::CELL_AIR ||
+                    cell_type[index_00 - neighbor_offset] != grid_cell_t::CELL_AIR)
+                       ? 1.0f
+                       : 0.0f;
+  float valid_10 = (cell_type[index_10] != grid_cell_t::CELL_AIR ||
+                    cell_type[index_10 - neighbor_offset] != grid_cell_t::CELL_AIR)
+                       ? 1.0f
+                       : 0.0f;
+  float valid_11 = (cell_type[index_11] != grid_cell_t::CELL_AIR ||
+                    cell_type[index_11 - neighbor_offset] != grid_cell_t::CELL_AIR)
+                       ? 1.0f
+                       : 0.0f;
+  float valid_01 = (cell_type[index_01] != grid_cell_t::CELL_AIR ||
+                    cell_type[index_01 - neighbor_offset] != grid_cell_t::CELL_AIR)
+                       ? 1.0f
+                       : 0.0f;
 
-  //***** vx transfer from grid to particle *****
+  // invalid samples are dropped, so the remaining weights no longer sum to one
+  float valid_weight_sum = valid_00 * stencil.weight_00 + valid_10 * stencil.weight_10 +
+                           valid_11 * stencil.weight_11 + valid_01 * stencil.weight_01;
 
-  // determine offsets based on which velocity component we are interpolating
-  // particle positions are shifted since velocities are in the center of sides of cell
-  // doing this we transform from the cells grid to the grid formed by
-  // the points where the vx velocities are (center of the vertical sides of the cells)
-  // for vx: offset_x = 0, offset_y = half_cell
-
-  // shift particle position into the velocity components coordinate system
-  float vx_particle_pos_x = px;
-  float vx_particle_pos_y = py - half_cell;
-
-  // clamp particle position to safe range (one cell away from boundaries)
-  vx_particle_pos_x = utils::clamp(vx_particle_pos_x, min_pos, max_pos_x);
-  vx_particle_pos_y = utils::clamp(vx_particle_pos_y, min_pos, max_pos_y);
-
-  // determine which cell (within the staggered velocity grid)
-  int vx_velocities_grid_cell_i = (int)(vx_particle_pos_x * inv_cell_size);
-  int vx_velocities_grid_cell_j = (int)(vx_particle_pos_y * inv_cell_size);
-
-  // clamp cell indices so +1 never exceeds bounds
-  vx_velocities_grid_cell_i = utils::clamp(vx_velocities_grid_cell_i, 0, max_cell_i);
-  vx_velocities_grid_cell_j = utils::clamp(vx_velocities_grid_cell_j, 0, max_cell_j);
-
-  // calculate where inside the cell the particle is
-  float vx_delta_x = vx_particle_pos_x - vx_velocities_grid_cell_i * cell_size;
-  float vx_delta_y = vx_particle_pos_y - vx_velocities_grid_cell_j * cell_size;
-
-  // precompute normalized weights to avoid redundant calculations
-  float vx_tx = vx_delta_x * inv_cell_size;
-  float vx_ty = vx_delta_y * inv_cell_size;
-  float vx_sx = 1.0f - vx_tx;
-  float vx_sy = 1.0f - vx_ty;
-
-  // calculate weights
-  float vx_weight1 = vx_sx * vx_sy;  // weight for bottom left
-  float vx_weight2 = vx_tx * vx_sy;  // weight for bottom right
-  float vx_weight3 = vx_tx * vx_ty;  // weight for top right
-  float vx_weight4 = vx_sx * vx_ty;  // weight for top left
-
-  // find the index of the four grid corners in the 1d array
-  int vx_base_index = vx_velocities_grid_cell_i * size_y + vx_velocities_grid_cell_j;
-  int vx_index_00 = vx_base_index;               // bottom left
-  int vx_index_10 = vx_base_index + size_y;      // bottom right
-  int vx_index_11 = vx_base_index + size_y + 1;  // top right
-  int vx_index_01 = vx_base_index + 1;           // top left
-
-  // offset to find the neighboring cell that shares this velocity
-  // vx velocities sit on vertical faces between cell (i-1,j) and cell (i,j)
-  // in column-major layout, moving left one cell means subtracting size_y
-  int vx_offset = size_y;
-
-  // check if each velocity sample is valid
-  // a velocity is valid if at least one of the two cells it borders is not air
-  // if both cells are air, no fluid ever contributed to that velocity
-  float valid_vx_00 =
-      (cell_type[vx_index_00] != grid_cell_t::CELL_AIR || cell_type[vx_index_00 - vx_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-  float valid_vx_10 =
-      (cell_type[vx_index_10] != grid_cell_t::CELL_AIR || cell_type[vx_index_10 - vx_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-  float valid_vx_11 =
-      (cell_type[vx_index_11] != grid_cell_t::CELL_AIR || cell_type[vx_index_11 - vx_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-  float valid_vx_01 =
-      (cell_type[vx_index_01] != grid_cell_t::CELL_AIR || cell_type[vx_index_01 - vx_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-
-  // sum of weights from valid samples only
-  // we need this because invalid samples are excluded, so weights no longer sum to 1
-  float valid_weight_sum_vx =
-      valid_vx_00 * vx_weight1 + valid_vx_10 * vx_weight2 + valid_vx_11 * vx_weight3 + valid_vx_01 * vx_weight4;
-
-  // only update particle if we have valid velocity data to interpolate from
-  if (valid_weight_sum_vx > 0.0f) {
-    // pic velocity = weighted average of current grid velocities
-    // each term is multiplied by validity (0 or 1) to exclude air-only samples
-    // divide by valid weight sum to get proper weighted average
-    float pic_vx = (valid_vx_00 * vx_weight1 * grid_vx[vx_index_00] + valid_vx_10 * vx_weight2 * grid_vx[vx_index_10] +
-                    valid_vx_11 * vx_weight3 * grid_vx[vx_index_11] + valid_vx_01 * vx_weight4 * grid_vx[vx_index_01]) /
-                   valid_weight_sum_vx;
-
-    // flip correction = weighted average of velocity CHANGE
-    // same validity filtering applied here
-    float corr_vx = (valid_vx_00 * vx_weight1 * (grid_vx[vx_index_00] - grid_previous_vx[vx_index_00]) +
-                     valid_vx_10 * vx_weight2 * (grid_vx[vx_index_10] - grid_previous_vx[vx_index_10]) +
-                     valid_vx_11 * vx_weight3 * (grid_vx[vx_index_11] - grid_previous_vx[vx_index_11]) +
-                     valid_vx_01 * vx_weight4 * (grid_vx[vx_index_01] - grid_previous_vx[vx_index_01])) /
-                    valid_weight_sum_vx;
-
-    // flip velocity = current particle velocity + grid velocity change
-    float flip_vx = particle->vx + corr_vx;
-
-    // blend pic and flip based on ratio
-    float new_vx = (1.0f - FLIP_RATIO) * pic_vx + FLIP_RATIO * flip_vx;
-    particle->vx = new_vx;
+  // nothing to interpolate from, particle keeps its current velocity
+  if (valid_weight_sum <= 0.0f) {
+    return particle_velocity;
   }
-  // if no valid samples, particle keeps its current vx unchanged
 
-  //***** vy transfer from grid to particle *****
+  // pic velocity = weighted average of the current grid velocities
+  float pic = (valid_00 * stencil.weight_00 * grid_velocity[index_00] +
+               valid_10 * stencil.weight_10 * grid_velocity[index_10] +
+               valid_11 * stencil.weight_11 * grid_velocity[index_11] +
+               valid_01 * stencil.weight_01 * grid_velocity[index_01]) /
+              valid_weight_sum;
 
-  // determine offsets based on which velocity component we are interpolating
-  // particle positions are shifted since velocities are in the center of sides of cell
-  // doing this we transform from the cells grid to the grid formed by
-  // the points where the vy velocities are (center of the horizontal sides of the cells)
-  // for vy: offset_x = half_cell, offset_y = 0
+  // flip correction = weighted average of the velocity CHANGE
+  float correction = (valid_00 * stencil.weight_00 * (grid_velocity[index_00] - grid_previous_velocity[index_00]) +
+                      valid_10 * stencil.weight_10 * (grid_velocity[index_10] - grid_previous_velocity[index_10]) +
+                      valid_11 * stencil.weight_11 * (grid_velocity[index_11] - grid_previous_velocity[index_11]) +
+                      valid_01 * stencil.weight_01 * (grid_velocity[index_01] - grid_previous_velocity[index_01])) /
+                     valid_weight_sum;
 
-  // shift particle position into the velocity components coordinate system
-  float vy_particle_pos_x = px - half_cell;
-  float vy_particle_pos_y = py;
-
-  // clamp particle position to safe range (one cell away from boundaries)
-  vy_particle_pos_x = utils::clamp(vy_particle_pos_x, min_pos, max_pos_x);
-  vy_particle_pos_y = utils::clamp(vy_particle_pos_y, min_pos, max_pos_y);
-
-  // determine which cell (within the staggered velocity grid)
-  int vy_velocities_grid_cell_i = (int)(vy_particle_pos_x * inv_cell_size);
-  int vy_velocities_grid_cell_j = (int)(vy_particle_pos_y * inv_cell_size);
-
-  // clamp cell indices so +1 never exceeds bounds
-  vy_velocities_grid_cell_i = utils::clamp(vy_velocities_grid_cell_i, 0, max_cell_i);
-  vy_velocities_grid_cell_j = utils::clamp(vy_velocities_grid_cell_j, 0, max_cell_j);
-
-  // calculate where inside the cell the particle is
-  float vy_delta_x = vy_particle_pos_x - vy_velocities_grid_cell_i * cell_size;
-  float vy_delta_y = vy_particle_pos_y - vy_velocities_grid_cell_j * cell_size;
-
-  // precompute normalized weights to avoid redundant calculations
-  float vy_tx = vy_delta_x * inv_cell_size;
-  float vy_ty = vy_delta_y * inv_cell_size;
-  float vy_sx = 1.0f - vy_tx;
-  float vy_sy = 1.0f - vy_ty;
-
-  // calculate weights
-  float vy_weight1 = vy_sx * vy_sy;  // weight for bottom left
-  float vy_weight2 = vy_tx * vy_sy;  // weight for bottom right
-  float vy_weight3 = vy_tx * vy_ty;  // weight for top right
-  float vy_weight4 = vy_sx * vy_ty;  // weight for top left
-
-  // find the index of the four grid corners in the 1d array
-  int vy_base_index = vy_velocities_grid_cell_i * size_y + vy_velocities_grid_cell_j;
-  int vy_index_00 = vy_base_index;               // bottom left
-  int vy_index_10 = vy_base_index + size_y;      // bottom right
-  int vy_index_11 = vy_base_index + size_y + 1;  // top right
-  int vy_index_01 = vy_base_index + 1;           // top left
-
-  // offset to find the neighboring cell that shares this velocity
-  // v velocities sit on horizontal faces between cell (i,j-1) and cell (i,j)
-  // in column-major layout, moving down one cell means subtracting 1
-  int vy_offset = 1;
-
-  // check if each velocity sample is valid
-  float valid_vy_00 =
-      (cell_type[vy_index_00] != grid_cell_t::CELL_AIR || cell_type[vy_index_00 - vy_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-  float valid_vy_10 =
-      (cell_type[vy_index_10] != grid_cell_t::CELL_AIR || cell_type[vy_index_10 - vy_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-  float valid_vy_11 =
-      (cell_type[vy_index_11] != grid_cell_t::CELL_AIR || cell_type[vy_index_11 - vy_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-  float valid_vy_01 =
-      (cell_type[vy_index_01] != grid_cell_t::CELL_AIR || cell_type[vy_index_01 - vy_offset] != grid_cell_t::CELL_AIR)
-          ? 1.0f
-          : 0.0f;
-
-  // sum of weights from valid samples only
-  float valid_weight_sum_vy =
-      valid_vy_00 * vy_weight1 + valid_vy_10 * vy_weight2 + valid_vy_11 * vy_weight3 + valid_vy_01 * vy_weight4;
-
-  // only update particle if we have valid velocity data to interpolate from
-  if (valid_weight_sum_vy > 0.0f) {
-    // pic velocity = weighted average of current grid velocities
-    float pic_vy = (valid_vy_00 * vy_weight1 * grid_vy[vy_index_00] + valid_vy_10 * vy_weight2 * grid_vy[vy_index_10] +
-                    valid_vy_11 * vy_weight3 * grid_vy[vy_index_11] + valid_vy_01 * vy_weight4 * grid_vy[vy_index_01]) /
-                   valid_weight_sum_vy;
-
-    // flip correction = weighted average of velocity CHANGE
-    float corr_vy = (valid_vy_00 * vy_weight1 * (grid_vy[vy_index_00] - grid_previous_vy[vy_index_00]) +
-                     valid_vy_10 * vy_weight2 * (grid_vy[vy_index_10] - grid_previous_vy[vy_index_10]) +
-                     valid_vy_11 * vy_weight3 * (grid_vy[vy_index_11] - grid_previous_vy[vy_index_11]) +
-                     valid_vy_01 * vy_weight4 * (grid_vy[vy_index_01] - grid_previous_vy[vy_index_01])) /
-                    valid_weight_sum_vy;
-
-    // flip velocity = current particle velocity + grid velocity change
-    float flip_vy = particle->vy + corr_vy;
-
-    // blend pic and flip based on ratio
-    float new_vy = (1.0f - FLIP_RATIO) * pic_vy + FLIP_RATIO * flip_vy;
-    particle->vy = new_vy;
-  }
-  // if no valid samples, particle keeps its current vy unchanged
+  // blend pic against flip, where flip is the particle velocity plus the change
+  return (1.0f - FLIP_RATIO) * pic + FLIP_RATIO * (particle_velocity + correction);
 }
 
-void Grid::handleParticleCollision(Particle* particle) {
-  // boundaries: one cell inward from walls
-  float min_x = cell_size + particle_radius;
-  float max_x = (size_x - 1) * cell_size - particle_radius;
-  float min_y = cell_size + particle_radius;
-  float max_y = (size_y - 1) * cell_size - particle_radius;
+// interpolates the corrected grid velocities back onto the particles, reusing the
+// stencils cached during the particle to grid pass
+void Grid::transferVelocitiesToParticles(Particle* particles, int num_particles) {
+  // vx samples sit on vertical faces between cell (i-1,j) and cell (i,j), so in
+  // this column major layout the neighbouring cell is one column back
+  const int vx_neighbor_offset = size_y;
+  // vy samples sit on horizontal faces between cell (i,j-1) and cell (i,j)
+  const int vy_neighbor_offset = 1;
 
-  float x = particle->x_pos;
-  float y = particle->y_pos;
-  float vx = particle->vx;
-  float vy = particle->vy;
-
-  // bounce off the wall with RESTITUTION_FACTOR * velocity
-  // FRICTION_FACTOR slows particles in direction of wall
-  // the velocity is only reflected when it actually points into the wall.
-  // pushParticlesApart can shove a particle past the boundary while its velocity
-  // already points back inward, and reflecting that would aim it at the wall again
-
-  // check left wall
-  if (x < min_x) {
-    x = min_x;
-    if (vx < 0.0f) {
-      vx = -vx * RESTITUTION_FACTOR;  // bounce instead of stick
-    }
-    vy = vy * FRICTION_FACTOR;  // apply friction to sliding
+  for (int i = 0; i < num_particles; i++) {
+    particles[i].vx =
+        sampleComponentToParticle(vx_stencils[i], grid_vx, grid_previous_vx, vx_neighbor_offset, particles[i].vx);
+    particles[i].vy =
+        sampleComponentToParticle(vy_stencils[i], grid_vy, grid_previous_vy, vy_neighbor_offset, particles[i].vy);
   }
-  // check right wall
-  if (x > max_x) {
-    x = max_x;
-    if (vx > 0.0f) {
-      vx = -vx * RESTITUTION_FACTOR;
-    }
-    vy = vy * FRICTION_FACTOR;
-  }
-  // check bottom wall
-  if (y < min_y) {
-    y = min_y;
-    if (vy < 0.0f) {
-      vy = -vy * RESTITUTION_FACTOR;
-    }
-    vx = vx * FRICTION_FACTOR;
-  }
-  // check top wall
-  if (y > max_y) {
-    y = max_y;
-    if (vy > 0.0f) {
-      vy = -vy * RESTITUTION_FACTOR;
-    }
-    vx = vx * FRICTION_FACTOR;
-  }
-
-  // update particle
-  particle->x_pos = x;
-  particle->y_pos = y;
-  particle->vx = vx;
-  particle->vy = vy;
 }
 
-void Grid::initParticleSpatialHash(int max_particles, float p_radius) {
+void Grid::initParticleBuffers(int max_particles, float p_radius) {
   // the spatial hash grid is separate from the velocity grid
   // it uses spacing of 2.2 * particle_radius so particles that could
   // potentially collide (distance < 2 * radius) are in same or adjacent cells
@@ -640,6 +444,10 @@ void Grid::initParticleSpatialHash(int max_particles, float p_radius) {
   // allocate particle density array (same size as velocity grid)
   particle_density = new float[num_cells];
   particle_rest_density = 0.0f;
+
+  // bilinear stencils shared between the two velocity transfer passes
+  vx_stencils = new TransferStencil[max_particles];
+  vy_stencils = new TransferStencil[max_particles];
 }
 
 void Grid::pushParticlesApart(Particle* particles, int num_particles, int num_iterations) {
