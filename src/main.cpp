@@ -129,9 +129,7 @@ void visualizeParticles() {
   const float led_scale_x = 7.0f / (render_max_x - render_min_x);
   const float led_scale_y = 7.0f / (render_max_y - render_min_y);
 
-  for (int i = 0; i < NUM_LEDS; i++) {
-    ledNextIntensity[i] = 0.0f;
-  }
+  memset(ledNextIntensity, 0, sizeof(ledNextIntensity));
 
   // Splat each particle into four LEDs instead of truncating to one LED.
   // This keeps lower particle counts from looking like hard cell jumps.
@@ -401,23 +399,17 @@ void loop() {
     t_vis = (micros() - t_vis_start) / 1000.0f;
 
     // print debug info every second
+    // kept to a single write: a dozen separate printfs over usb cdc stalled the
+    // frame they landed on, showing up as a once per second stutter
     static unsigned long lastPrintTime = 0;
     if (currentTime - lastPrintTime > 1000) {
       float total_ms = t_integrate + t_push + t_classify + t_grid_prep + t_p2g + t_density + t_solve + t_g2p + t_vis;
       float max_fps = 1000.0f / total_ms;  // Theoretical max FPS based on calc time
 
-      Serial.println("\n--- Performance Stats ---");
-      Serial.printf("Total Frame Time: %.2f ms | Max FPS: %.1f\n", total_ms, max_fps);
-      Serial.println("Breakdown:");
-      Serial.printf("  1. Integrate: %.2f ms\n", t_integrate);
-      Serial.printf("  2. Separation:%.2f ms\n", t_push);
-      Serial.printf("  3. Classify:  %.2f ms\n", t_classify);
-      Serial.printf("  4. Grid Prep: %.2f ms\n", t_grid_prep);
-      Serial.printf("  5. P -> G:    %.2f ms\n", t_p2g);
-      Serial.printf("  6. Density:   %.2f ms\n", t_density);
-      Serial.printf("  7. Solver:    %.2f ms\n", t_solve);
-      Serial.printf("  8. G -> P:    %.2f ms\n", t_g2p);
-      Serial.printf("  9. Visualize: %.2f ms\n", t_vis);
+      Serial.printf(
+          "%.2f ms (max %.0f fps) | integrate %.2f separate %.2f classify %.2f prep %.2f p2g %.2f density %.2f "
+          "solve %.2f g2p %.2f visualize %.2f\n",
+          total_ms, max_fps, t_integrate, t_push, t_classify, t_grid_prep, t_p2g, t_density, t_solve, t_g2p, t_vis);
 
       lastPrintTime = currentTime;
     }
