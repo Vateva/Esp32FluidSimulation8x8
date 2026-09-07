@@ -25,6 +25,8 @@ Grid::Grid() {
   particle_radius = 0.0f;
   liquid_cell_ids = new int[num_cells];
   num_liquid_cells = 0;
+  solver_cells = new SolverCell[num_cells];
+  num_solver_cells = 0;
   p_num_x = 0;
   p_num_y = 0;
   p_inv_spacing = 0.0f;
@@ -294,57 +296,73 @@ void Grid::normalizeGridVelocities() {
   }
 }
 
+// builds the per cell solver coefficients that stay fixed for the whole solve.
+// cell types and densities are frozen once the solver starts, so the wall
+// coefficients, their sum, and the density correction only need computing once
+// instead of once per cell per iteration
+void Grid::prepareSolverCells() {
+  bool has_density = (particle_density != nullptr && particle_rest_density > 0.0f);
+
+  num_solver_cells = 0;
+
+  for (int cell = 0; cell < num_liquid_cells; cell++) {
+    int index_i_j = liquid_cell_ids[cell];
+
+    // s = 1 if not wall, 0 if wall
+    float s_iplus1_j = (cell_type[index_i_j + size_y] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
+    float s_iminus1_j = (cell_type[index_i_j - size_y] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
+    float s_i_jplus1 = (cell_type[index_i_j + 1] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
+    float s_i_jminus1 = (cell_type[index_i_j - 1] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
+
+    float sum_s = s_iplus1_j + s_iminus1_j + s_i_jplus1 + s_i_jminus1;
+
+    // walled in on all four sides, there is nowhere to push the flow
+    if (sum_s == 0.0f) {
+      continue;
+    }
+
+    // fold the overrelaxation and the division into the per face factors
+    float scale = OVERRELAXATION / sum_s;
+
+    SolverCell& solver_cell = solver_cells[num_solver_cells++];
+    solver_cell.index = index_i_j;
+    solver_cell.factor_left = s_iminus1_j * scale;
+    solver_cell.factor_right = s_iplus1_j * scale;
+    solver_cell.factor_down = s_i_jminus1 * scale;
+    solver_cell.factor_up = s_i_jplus1 * scale;
+
+    // drift compensation: if local density is higher than rest density,
+    // add extra divergence to push particles apart and prevent volume loss
+    solver_cell.divergence_offset = 0.0f;
+    if (has_density) {
+      float compression = particle_density[index_i_j] - particle_rest_density;
+      if (compression > 0.0f) {
+        solver_cell.divergence_offset = -K_FACTOR * compression;
+      }
+    }
+  }
+}
+
 void Grid::forcingIncompressibility() {
-  float divergence;
-  int index_iplus1_j, index_i_j, index_i_jplus1, index_iminus1_j, index_i_jminus1;
-  float sum_s;
-  float vx_iplus1_j, vx_i_j, vy_i_jplus1, vy_i_j;
+  prepareSolverCells();
 
   for (int iter = 0; iter < INCOMPRESSIBILITY_ITERATIONS; iter++) {
-    for (int cell = 0; cell < num_liquid_cells; cell++) {
-      index_i_j = liquid_cell_ids[cell];
+    for (int cell = 0; cell < num_solver_cells; cell++) {
+      const SolverCell& solver_cell = solver_cells[cell];
 
-      index_iplus1_j = index_i_j + size_y;
-      index_i_jplus1 = index_i_j + 1;
+      int index_i_j = solver_cell.index;
+      int index_iplus1_j = index_i_j + size_y;
+      int index_i_jplus1 = index_i_j + 1;
 
-      index_iminus1_j = index_i_j - size_y;
-      index_i_jminus1 = index_i_j - 1;
+      // velocity divergence (how much flow is leaving the cell), already
+      // carrying the density correction
+      float divergence = grid_vx[index_iplus1_j] - grid_vx[index_i_j] + grid_vy[index_i_jplus1] - grid_vy[index_i_j] +
+                         solver_cell.divergence_offset;
 
-      // s = 1 if not wall, 0 if wall
-      float s_iplus1_j = (cell_type[index_iplus1_j] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
-      float s_iminus1_j = (cell_type[index_iminus1_j] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
-      float s_i_jplus1 = (cell_type[index_i_jplus1] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
-      float s_i_jminus1 = (cell_type[index_i_jminus1] != grid_cell_t::CELL_WALL) ? 1.0f : 0.0f;
-
-      vx_iplus1_j = grid_vx[index_iplus1_j];  // right vx
-      vx_i_j = grid_vx[index_i_j];            // left vx
-      vy_i_jplus1 = grid_vy[index_i_jplus1];  // top vy
-      vy_i_j = grid_vy[index_i_j];            // bottom vy
-
-      // compute velocity divergence (how much flow is leaving the cell)
-      divergence = vx_iplus1_j - vx_i_j + vy_i_jplus1 - vy_i_j;
-
-      // drift compensation: if local density is higher than rest density,
-      // add extra divergence to push particles apart and prevent volume loss
-      if (particle_density != nullptr && particle_rest_density > 0.0f) {
-        float compression = particle_density[index_i_j] - particle_rest_density;
-        if (compression > 0.0f) {
-          divergence = divergence - (K_FACTOR * compression);
-        }
-      }
-
-      divergence = OVERRELAXATION * divergence;
-
-      sum_s = s_iplus1_j + s_iminus1_j + s_i_jplus1 + s_i_jminus1;
-      if (sum_s == 0) {
-        continue;
-      }
-      float inv_sum_s = 1.0f / sum_s;  // compute inverse only once to avoid division as much as possible
-
-      grid_vx[index_i_j] = grid_vx[index_i_j] + (divergence * (s_iminus1_j * inv_sum_s));
-      grid_vx[index_iplus1_j] = grid_vx[index_iplus1_j] - (divergence * (s_iplus1_j * inv_sum_s));
-      grid_vy[index_i_j] = grid_vy[index_i_j] + (divergence * (s_i_jminus1 * inv_sum_s));
-      grid_vy[index_i_jplus1] = grid_vy[index_i_jplus1] - (divergence * (s_i_jplus1 * inv_sum_s));
+      grid_vx[index_i_j] += divergence * solver_cell.factor_left;
+      grid_vx[index_iplus1_j] -= divergence * solver_cell.factor_right;
+      grid_vy[index_i_j] += divergence * solver_cell.factor_down;
+      grid_vy[index_i_jplus1] -= divergence * solver_cell.factor_up;
     }
   }
 }

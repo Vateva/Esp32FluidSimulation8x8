@@ -20,6 +20,18 @@ class Grid {
     float weight_01;  // top left
   };
 
+  // one liquid cell with its solver coefficients already folded together. the
+  // wall coefficients and the density correction depend only on cell types and
+  // densities, neither of which changes while the solver iterates
+  struct SolverCell {
+    int index;
+    float divergence_offset;  // drift compensation for a cell denser than rest
+    float factor_left;        // OVERRELAXATION * s / sum_s, per face
+    float factor_right;
+    float factor_down;
+    float factor_up;
+  };
+
   int size_x, size_y;   // size x * y
   int num_cells;        // total number of cells
   float cell_size;      // physical size of one grid cell
@@ -49,12 +61,16 @@ class Grid {
   int* liquid_cell_ids;         // compact list of liquid cells for solver iteration
   int num_liquid_cells;
 
+  SolverCell* solver_cells;  // liquid cells with precomputed solver coefficients
+  int num_solver_cells;
+
   // bilinear stencils cached by the particle to grid transfer. particles do not
   // move between that pass and the grid to particle pass, so the stencils are
   // identical and the second pass reuses them instead of recomputing
   TransferStencil* vx_stencils;
   TransferStencil* vy_stencils;
 
+  void prepareSolverCells();
   TransferStencil computeTransferStencil(float pos_x, float pos_y) const;
   float sampleComponentToParticle(const TransferStencil& stencil, const float* grid_velocity,
                                   const float* grid_previous_velocity, int neighbor_offset,
