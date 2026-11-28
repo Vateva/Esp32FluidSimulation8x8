@@ -90,29 +90,29 @@ The simulation uses a 500mm x 500mm virtual container. Particles are constrained
 Particle-In-Cell hybrid method combining Lagrangian particles with Eulerian grid:
 - **400 Particles:** hexagonally packed for optimal density, radius = 0.3 * cell_size(*)
 - **20x20 Simulation Grid:** provides velocity field for incompressibility solving(*)
-- **FLIP/PIC Blending:** 94% FLIP + 6% PIC for stability while preserving momentum(*)
-- **Frame Interval:** 23ms real-time (43.5 fps target)(*)
-- **Physics Timestep:** 27.6ms simulated time per frame (1.2x speed multiplier snappier fluid motion)(*)
+- **FLIP/PIC Blending:** 99% FLIP + 1% PIC per 23ms, rescaled per frame (~99.6% FLIP at 10ms)(*)
+- **Frame Interval:** 10ms real-time (100 fps target)(*)
+- **Physics Timestep:** 17ms simulated time per frame (1.7x speed multiplier, raised from 1.2x at 23ms frames to keep the same tilt response)(*)
 - **Gravity Magnitude:** 9.81 m/s^2, direction updated from accelerometer each frame(*)
 
 ### Incompressibility Solver
 Iterative pressure projection using Gauss-Seidel with successive over-relaxation:
 - **15 Iterations:** balances accuracy vs. computation time (~1.5ms solve time)(*)
 - **Over-Relaxation Factor:** 1.9x to accelerate convergence(*)
-- **Density Correction:** compensates for particle drift using K-factor = 1.0(configurable)(*)
+- **Density Correction:** compensates for particle drift using K-factor = 3.0, raised from 1.0 at 23ms frames to keep the same fluid volume and liveliness(*)
 - **Grid Classification:** cells marked as LIQUID, AIR, or WALL based on particle occupancy
 
 ### Particle Dynamics Pipeline
 Nine-stage FLIP cycle executed each frame:
 1. **Integration:** apply gravity, update positions based on velocity
-2. **Separation:** push overlapping particles apart (2 iterations, spatial hash grid)
+2. **Separation:** push overlapping particles apart (1 iteration, spatial hash grid)(*)
 3. **Collision & Classification:** clamp particles inside boundaries with restitution/friction, then mark the cells they land in as liquid (one fused pass, since collisions never read cell types)
-4. **Grid Preparation:** save previous velocities, zero velocities and weight accumulators
+4. **Grid Preparation:** zero velocities and weight accumulators
 5. **Particle → Grid Transfer:** scatter particle velocities to grid using bilinear weights, caching each particle's 4-point stencil
-6. **Normalization:** divide accumulated velocities by weights, restore wall velocities
+6. **Normalization:** divide accumulated velocities by weights, zero the fixed list of wall faces
 7. **Density Calculation:** compute particle density per cell for drift compensation
 8. **Incompressibility Solve:** iteratively adjust velocities to minimize divergence
-9. **Grid → Particle Transfer:** interpolate corrected velocities back to particles with FLIP/PIC blending, reusing the stencils cached in stage 5 (particles do not move in between, so the weights are identical)
+9. **Grid → Particle Transfer:** interpolate corrected velocities back to particles with FLIP/PIC blending, reusing the stencils cached in stage 5 (particles do not move in between, so the weights are identical). Face validity and the folded PIC/FLIP term are tabulated once per face, so each particle component needs one weighted sum and one division
 
 ### Spatial Hash Grid
 Efficient particle separation using uniform grid acceleration structure:
@@ -156,14 +156,15 @@ Particle density mapping to LED colors with foam effect:
 - **Liquid Rendering:** LEDs with intensity above 2.0 show fluid color at current brightness(*)
 - **Foam Effect:** LEDs above the current foam threshold display white at 30% brightness(*)
 - **Brightness Scaling:** base color RGB values multiplied by brightness factor (3-13)(*)
-- **LED Smoothing:** particles are bilinearly splatted into neighboring LEDs with 0.60 frame persistence(*)
-- **Update Rate:** 23ms target frame interval (~43.5 fps), with measured compute headroom up to ~122 fps
+- **LED Smoothing:** particles are bilinearly splatted into neighboring LEDs with 0.60 persistence per 23ms, rescaled per frame (~0.80 at 10ms)(*)
+- **Update Rate:** 10ms target frame interval (100 fps), with measured compute headroom up to ~295 fps
+- **Async Output:** `matrix.show()` runs in a task pinned to core 0, so the ~1.9ms WS2812 transmission overlaps the next physics step on core 1
 - Physical-to-pixel mapping: reachable particle region (meters) -> LED coordinates (0-7)
 
 ### Accelerometer Integration
 Real-time gravity direction from QMI8658 6-axis IMU:
 - **Sensor Mode:** accelerometer only (gyroscope disabled for efficiency)
-- **Update Frequency:** every frame (~43 Hz)
+- **Update Frequency:** polled every 4ms by the core 0 display task, each frame picks up the latest reading
 - **Range:** ±4g with 8192 LSB/g sensitivity
 - **Axis Mapping:** device Y-axis → simulation X (horizontal), device X-axis → simulation Y (vertical)
 - **Magnitude:** constant 9.81 m/s², direction varies with tilt
@@ -176,10 +177,22 @@ Real-time gravity direction from QMI8658 6-axis IMU:
 - **Simulation Grid:** 20x20 cells (400 total)
 - **Display Grid:** 8x8 LEDs (64 total, low-resolution fluid projection)
 - **Particle Count:** 400 active particles
-- **Frame Interval:** 23ms target (43.5 fps)
-- **Measured Compute Headroom:** 8.16ms total frame time (~122.5 fps theoretical max)
-- **Frame Breakdown** (measured on hardware *before* the optimization pass described
-  below; the stage names match the serial report, which now prints on one line):
+- **Frame Interval:** 10ms target (100 fps)
+- **Measured Compute Headroom:** ~3.4ms total frame time (~295 fps theoretical max)
+- **Current Frame Breakdown** (measured on hardware after both optimization passes
+  described below):
+  - Integration: ~0.03ms
+  - Separation: ~1.48ms
+  - Classify: ~0.10ms
+  - Grid Prep: ~0.01ms
+  - P->G Transfer: ~0.45ms
+  - Density: ~0.12ms
+  - Solver: ~0.60ms
+  - G->P Transfer: ~0.47ms
+  - Visualization: ~0.15ms (the LED transmission now runs on core 0)
+  - **Total:** ~3.4ms per frame
+- **Original Frame Breakdown** (measured on hardware *before* either optimization
+  pass; the stage names match the serial report, which now prints on one line):
   - Integration: ~0.02ms
   - Separation: ~2.40ms
   - Classify: ~0.11ms
@@ -194,9 +207,34 @@ Real-time gravity direction from QMI8658 6-axis IMU:
 Since those numbers were taken, the grid to particle transfer was changed to reuse
 the stencils computed by the particle to grid pass, and the solver's per cell wall
 coefficients were hoisted out of its iteration loop. On an x86 host build the whole
-step runs 13.5% faster; the on-device breakdown has not been re-measured. Note that
-`matrix.show()` blocks for the full ~1.9ms WS2812 transmission, which dominates the
-visualization stage and is not addressed by any of that work.
+step runs 13.5% faster; the on-device breakdown has not been re-measured.
+
+A second pass then:
+- removed the framework's `-Os`, which had been overriding `-O3` (see below)
+- inlined the separation pass's inverse square root, which was making two `memcpy`
+  library calls per overlapping pair
+- scanned each spatial hash column as one contiguous run
+- tabulated grid to particle face data once per frame
+- replaced the wall velocity restore with a fixed face list
+- moved `matrix.show()` and the accelerometer read to core 0
+
+The physics changes were checked on the host against the previous code: the
+separation and wall changes are bit identical over 600 frames, and the grid to
+particle rewrite only differs by float rounding, with long run kinetic energy and
+fluid spread inside the noise of the old code's own `-ffast-math` build. The host
+step got about 18% faster. On the device the frame went from ~8.16ms to ~3.4ms.
+The visualization stage no longer includes the ~1.9ms transmission, and the
+accelerometer read is no longer on the simulation core.
+
+That headroom moved the frame interval from 23ms to 10ms. Shorter physics steps
+on their own made the fluid calmer and denser, because much of the old motion
+came from the density correction fighting the compression of long steps. Raising
+`SPEED_MULTIPLIER` to 1.7 and `K_FACTOR` to 3.0 restored it, matched in a host
+simulation against the 23ms build on tilt response time, lit LED count and
+fluid motion. One separation pass instead of two, less PIC damping and less wall
+friction then brought back the splash: more isolated droplets and foam than the
+23ms build. The single separation pass also makes that stage roughly half as
+expensive, so the frame breakdown above overstates it.
 
 ### Memory Usage
 - **Particle Array:** 400 * 16 bytes = 6.4 KB
@@ -208,10 +246,14 @@ visualization stage and is not addressed by any of that work.
 - **Liquid Cell List:** 400 * 4 bytes = 1.6 KB
 - **Solver Cells:** 400 * 24 bytes = 9.6 KB (precomputed per-cell coefficients)
 - **Transfer Stencils:** 2 * 400 * 20 bytes = 16 KB (shared between the two transfer passes)
-- **Total:** ~30 KB for the main simulation arrays
+- **Face Sample Tables:** 4 * 400 * 4 bytes = 6.4 KB (grid to particle validity and folded PIC/FLIP term)
+- **Wall Face Lists:** 2 * 400 * 4 bytes = 3.2 KB (allocated for the worst case, filled once)
+- **Total:** ~40 KB for the main simulation arrays
 
 ### Compiler Optimizations
-Aggressive optimization flags for maximum performance:
+Aggressive optimization flags for maximum performance. The Arduino framework
+appends its own `-Os` after `build_flags`, and the last `-O` flag wins, so
+`build_unflags = -Os` is required for `-O3` to take effect:
 - **-O3:** maximum optimization level
 - **-ffast-math:** aggressive floating-point optimizations (IEEE compliance relaxed)
 - **-funroll-loops:** unroll loops for better pipelining
@@ -229,8 +271,8 @@ Implemented following Ten Minute Physics tutorial closely (https://www.youtube.c
 - **Transfer P→G:** particles scatter velocities to grid with bilinear interpolation
 - **Solve Pressure:** grid velocities adjusted to satisfy â‹…u = 0
 - **Transfer G→P:** particles updated with FLIP/PIC blend:
-  - **PIC (6%):** vnew = vgrid (dissipative, stable)
-  - **FLIP (94%):** vnew = vold + (vgrid - vgrid_old) (preserves momentum)
+  - **PIC (~0.4% per 10ms frame):** vnew = vgrid (dissipative, stable)
+  - **FLIP (~99.6% per 10ms frame):** vnew = vold + (vgrid - vgrid_old) (preserves momentum)
 
 ### Pressure Projection
 - **Divergence Calculation:** sum of velocity flux through cell faces
@@ -243,7 +285,7 @@ Implemented following Ten Minute Physics tutorial closely (https://www.youtube.c
 Handles boundaries with configurable restitution and friction:
 - **Wall Detection:** clamp position one simulation cell plus particle_radius inside the domain
 - **Restitution Factor:** 0.2 (20% velocity preserved on bounce)(*)
-- **Friction Factor:** 0.2 (20% tangential velocity preserved)(*)
+- **Friction Factor:** 0.5 per 23ms (50% tangential velocity preserved), rescaled per frame (~0.74 at 10ms)(*)
 - **Clamping:** prevents particles from penetrating walls
 - Applied after position update, before grid transfer
 
@@ -275,7 +317,10 @@ build_flags =
     -fomit-frame-pointer
     ; disable debug overhead
     -DCORE_DEBUG_LEVEL=0
-    
+; the framework appends -Os after build_flags and the last -O wins, which
+; silently turned the -O3 above into a size optimized build
+build_unflags = -Os
+
 monitor_speed = 115200
 upload_speed = 921600
 
@@ -290,11 +335,14 @@ Flash mode and size are pinned explicitly since this board's flash chip isn't al
 All simulation parameters can be adjusted in `config.h`:
 
 ### Physics Constants
+Factors applied once per frame are written as `PER_FRAME(value at 23ms)`, which
+rescales them so changing `FRAME_INTERVAL` keeps their effect per second.
 ```cpp
 GRAVITY_MAGNITUDE = 9.81f          // m/s²
-FRAME_INTERVAL = 0.023f            // base timestep
-SPEED_MULTIPLIER = 1.2f            // time acceleration
-FLIP_RATIO = 0.94f                 // FLIP vs PIC blend
+FRAME_INTERVAL = 0.010f            // real time between frames (100 fps)
+SPEED_MULTIPLIER = 1.7f            // time acceleration
+FLIP_RATIO = PER_FRAME(0.99f)      // FLIP vs PIC blend, 0.99 per 23ms
+K_FACTOR = 3.0f                    // density correction stiffness
 INCOMPRESSIBILITY_ITERATIONS = 15  // solver iterations
 OVERRELAXATION = 1.9f              // convergence acceleration
 ```
@@ -303,7 +351,8 @@ OVERRELAXATION = 1.9f              // convergence acceleration
 ```cpp
 NUM_PARTICLES = 400                // total particle count
 RESTITUTION_FACTOR = 0.2f          // bounce coefficient
-FRICTION_FACTOR = 0.2f             // wall friction
+FRICTION_FACTOR = PER_FRAME(0.5f)  // wall friction, 0.5 per 23ms
+SEPARATION_ITERATIONS = 1          // push apart passes per frame
 ```
 
 ### Grid Resolution
@@ -317,7 +366,7 @@ PHYSICAL_HEIGHT = 0.5f
 ### Visualization
 ```cpp
 PARTICLE_THRESHOLD = 2.0f          // min LED intensity for liquid color
-LED_PERSISTENCE = 0.60f            // display smoothing decay
+LED_PERSISTENCE = PER_FRAME(0.60f) // display smoothing decay, 0.60 per 23ms frame
 // Foam thresholds: 3.0, 1.6, 1.2, 0.8, 0.4  // configured in button presets
 ```
 
