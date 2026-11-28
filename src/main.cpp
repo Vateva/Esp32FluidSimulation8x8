@@ -14,9 +14,25 @@ ButtonHandler button;               // button
 unsigned long lastStepTime = 0;
 // const unsigned long stepInterval = (unsigned long)(DELTA_T * 1000.0f); // Moved to loop for consistency
 
-// gravity vector (updated from accelerometer each frame)
+// gravity vector used by the current frame, copied from the sensor values below
 float gravityX = 0.0f;
 float gravityY = -GRAVITY_MAGNITUDE;  // default: pointing down
+
+// latest accelerometer gravity, written by the display task on core 0 and read
+// by the simulation on core 1, so the pair is guarded by a spinlock
+float sensorGravityX = 0.0f;
+float sensorGravityY = -GRAVITY_MAGNITUDE;
+portMUX_TYPE gravityLock = portMUX_INITIALIZER_UNLOCKED;
+
+// matrix.show() blocks for the whole ~1.9ms WS2812 transmission, so it runs on
+// the otherwise idle core 0 while core 1 starts the next physics step.
+// displayIdle is held while a show is in flight so the pixel buffer is never
+// rewritten mid transmission
+TaskHandle_t displayTaskHandle = nullptr;
+SemaphoreHandle_t displayIdle = nullptr;
+
+// how often the display task refreshes gravity between frames
+#define SENSOR_POLL_MS 4
 
 // particle radius - calculated from cell size like reference code
 // reference uses: r = 0.3 * h where h is cell_size
@@ -170,6 +186,9 @@ void visualizeParticles() {
   // get current foam threshold
   float foam_threshold = button.getCurrentFoamThreshold();
 
+  // wait for the previous frame to finish transmitting before touching pixels
+  xSemaphoreTake(displayIdle, portMAX_DELAY);
+
   // turn on LEDs with scaled colors
   for (int i = 0; i < NUM_LEDS; i++) {
     float previous = ledIntensity[i] * LED_PERSISTENCE;
@@ -188,7 +207,8 @@ void visualizeParticles() {
     }
   }
 
-  matrix.show();
+  // hand the frame to the display task, which gives displayIdle back when done
+  xTaskNotifyGive(displayTaskHandle);
 }
 
 // read accelerometer and update gravity direction
@@ -202,8 +222,28 @@ void updateGravityFromSensor() {
   }
 
   // mappings based on your device orientation
-  gravityX = -accelY * GRAVITY_MAGNITUDE;
-  gravityY = accelX * GRAVITY_MAGNITUDE;
+  taskENTER_CRITICAL(&gravityLock);
+  sensorGravityX = -accelY * GRAVITY_MAGNITUDE;
+  sensorGravityY = accelX * GRAVITY_MAGNITUDE;
+  taskEXIT_CRITICAL(&gravityLock);
+}
+
+// runs on core 0: transmits each finished frame, and keeps gravity fresh by
+// polling the accelerometer every few ms in between, so the i2c read is off the
+// simulation core and the value a frame picks up is at most a few ms old
+void displayTask(void* parameters) {
+  for (;;) {
+
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SENSOR_POLL_MS)) > 0) {
+
+      matrix.show();
+      xSemaphoreGive(displayIdle);
+
+    }
+
+    updateGravityFromSensor();
+
+  }
 }
 
 // execute one complete flip timestep with profiling
@@ -322,6 +362,12 @@ void setup() {
   }
   Serial.println("QMI8658 initialized successfully!");
 
+  // start the display task on core 0. from here on only that task touches the
+  // matrix output and the i2c bus
+  displayIdle = xSemaphoreCreateBinary();
+  xSemaphoreGive(displayIdle);
+  xTaskCreatePinnedToCore(displayTask, "display", 4096, nullptr, 2, &displayTaskHandle, 0);
+
   // initialize particles in starting formation
   // this also calculates particleRadius
   Serial.println("Initializing particles...");
@@ -372,7 +418,15 @@ void loop() {
   static unsigned long accumulatedTime = 0;
   const unsigned long maxFrameCatchup = stepInterval * 2;
 
-  button.update();
+  /* a button action saves to NVS, and a flash write stalls interrupts long enough
+     to corrupt a WS2812 transmission in flight, so only poll the button while
+     no show is running. debouncing is time based, skipping a poll costs nothing */
+  if (xSemaphoreTake(displayIdle, 0) == pdTRUE) {
+
+    button.update();
+    xSemaphoreGive(displayIdle);
+
+  }
 
   // only run simulation step when enough time has passed for fixed timestep
   accumulatedTime += currentTime - lastStepTime;
@@ -384,8 +438,11 @@ void loop() {
   if (accumulatedTime >= stepInterval) {
     accumulatedTime -= stepInterval;
 
-    // read accelerometer and update gravity direction
-    updateGravityFromSensor();
+    // pick up the latest gravity the display task read from the accelerometer
+    taskENTER_CRITICAL(&gravityLock);
+    gravityX = sensorGravityX;
+    gravityY = sensorGravityY;
+    taskEXIT_CRITICAL(&gravityLock);
 
     // execute one complete flip simulation step (with profiling internally)
     runFLIPStep();
