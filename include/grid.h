@@ -35,10 +35,21 @@ class Grid {
     float factor_up;
   };
 
-  int size_x, size_y;   // size x * y
-  int num_cells;        // total number of cells
-  float cell_size;      // physical size of one grid cell
-  float inv_cell_size;  // inverse of cell size to avoid division
+  // the grid shape is fixed by config.h, so these are compile time constants
+  // the hot loops can fold into their index math
+  static constexpr int size_x = GRID_SIZE_X;
+  static constexpr int size_y = GRID_SIZE_Y;
+  static constexpr int num_cells = size_x * size_y;
+  static constexpr float cell_size = (PHYSICAL_WIDTH / GRID_SIZE_X > PHYSICAL_HEIGHT / GRID_SIZE_Y)
+                                         ? PHYSICAL_WIDTH / GRID_SIZE_X
+                                         : PHYSICAL_HEIGHT / GRID_SIZE_Y;
+  static constexpr float inv_cell_size = 1.0f / cell_size;
+
+  // vx and vy faces that touch a wall cell, built once from the wall layout
+  int* wall_vx_faces;
+  int* wall_vy_faces;
+  int num_wall_vx_faces;
+  int num_wall_vy_faces;
 
   float* grid_vx;           // array of vx in cell boundaries
   float* grid_vy;           // array of vy in cell boundaries
@@ -75,10 +86,18 @@ class Grid {
   TransferStencil* vx_stencils;
   TransferStencil* vy_stencils;
 
+  // per face tables for the grid to particle pass: 1 or 0 for whether the face
+  // borders any non air cell, and that flag times (v - FLIP_RATIO * v_previous)
+  float* vx_face_valid;
+  float* vy_face_valid;
+  float* vx_face_flip;
+  float* vy_face_flip;
+
   void prepareSolverCells();
   TransferStencil computeTransferStencil(float pos_x, float pos_y) const;
-  float sampleComponentToParticle(const TransferStencil& stencil, const float* grid_velocity,
-                                  const float* grid_previous_velocity, int neighbor_offset,
+  void prepareFaceSamples(const float* grid_velocity, const float* grid_previous_velocity, int neighbor_offset,
+                          float* face_valid, float* face_flip) const;
+  float sampleComponentToParticle(const TransferStencil& stencil, const float* face_valid, const float* face_flip,
                                   float particle_velocity) const;
 
  public:

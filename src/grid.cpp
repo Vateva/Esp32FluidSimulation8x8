@@ -1,16 +1,6 @@
 #include "grid.h"
 
 Grid::Grid() {
-  size_x = GRID_SIZE_X;
-  size_y = GRID_SIZE_Y;
-  num_cells = size_x * size_y;
-
-  // calculate cell spacing based on physical size and grid resolution
-  float cell_size_x = PHYSICAL_WIDTH / size_x;
-  float cell_size_y = PHYSICAL_HEIGHT / size_y;
-  cell_size = (cell_size_x > cell_size_y) ? cell_size_x : cell_size_y;
-  inv_cell_size = 1.0f / cell_size;
-
   // allocate memory for arrays
   grid_vx = new float[num_cells];
   grid_vy = new float[num_cells];
@@ -37,6 +27,15 @@ Grid::Grid() {
   particle_cell_ids = nullptr;
   vx_stencils = nullptr;
   vy_stencils = nullptr;
+  // zeroed so the unsampled faces below the neighbour offset read as invalid
+  vx_face_valid = new float[num_cells]();
+  vy_face_valid = new float[num_cells]();
+  vx_face_flip = new float[num_cells]();
+  vy_face_flip = new float[num_cells]();
+  wall_vx_faces = new int[num_cells];
+  wall_vy_faces = new int[num_cells];
+  num_wall_vx_faces = 0;
+  num_wall_vy_faces = 0;
 
   // initialize velocities to zero
   for (int i = 0; i < num_cells; i++) {
@@ -76,6 +75,36 @@ void Grid::markCellWalls() {
   // keep a pristine copy so each frame can reset to air with a single copy
   // instead of walking every cell and testing it for being a wall
   memcpy(cell_type_template, cell_type, num_cells * sizeof(grid_cell_t));
+
+  // walls never move, so the faces touching them are fixed too. a vx face sits
+  // between cell (i-1,j) and cell (i,j), a vy face between (i,j-1) and (i,j)
+  num_wall_vx_faces = 0;
+  num_wall_vy_faces = 0;
+
+  for (int i = 0; i < size_x; i++) {
+
+    for (int j = 0; j < size_y; j++) {
+
+      int index = i * size_y + j;
+      bool is_solid = (cell_type[index] == grid_cell_t::CELL_WALL);
+      bool left_is_solid = (i > 0 && cell_type[index - size_y] == grid_cell_t::CELL_WALL);
+      bool bottom_is_solid = (j > 0 && cell_type[index - 1] == grid_cell_t::CELL_WALL);
+
+      if (is_solid || left_is_solid) {
+
+        wall_vx_faces[num_wall_vx_faces++] = index;
+
+      }
+
+      if (is_solid || bottom_is_solid) {
+
+        wall_vy_faces[num_wall_vy_faces++] = index;
+
+      }
+
+    }
+
+  }
 }
 
 // save previous velocities to compute change in FLIP
@@ -171,30 +200,19 @@ void Grid::handleCollisionsAndMarkLiquid(Particle* particles, int num_particles)
 void Grid::restoreSolidCellVelocities() {
   // after transferring velocities from particles to grid, some velocity
   // may have been scattered onto faces adjacent to solid cells
-  // this resets those velocities to preserve boundary conditions
+  // this resets those velocities to preserve boundary conditions.
+  /* these faces always hold zero between frames: the solver's wall factors are
+     zero on them and nothing else writes them, so zero is the value to restore */
+  for (int face = 0; face < num_wall_vx_faces; face++) {
 
-  for (int i = 0; i < size_x; i++) {
-    for (int j = 0; j < size_y; j++) {
-      int index = i * size_y + j;
+    grid_vx[wall_vx_faces[face]] = 0.0f;
 
-      // check if current cell is solid
-      bool is_solid = (cell_type[index] == grid_cell_t::CELL_WALL);
+  }
 
-      // for u velocity at (i,j): restore if this cell is solid OR left neighbor is solid
-      // vx velocity sits on the face between cell (i-1,j) and cell (i,j)
-      // if either cell is solid, this velocity should not be modified by particles
-      bool left_is_solid = (i > 0 && cell_type[(i - 1) * size_y + j] == grid_cell_t::CELL_WALL);
-      if (is_solid || left_is_solid) {
-        grid_vx[index] = grid_previous_vx[index];
-      }
+  for (int face = 0; face < num_wall_vy_faces; face++) {
 
-      // for vy velocity at (i,j): restore if this cell is solid OR bottom neighbor is solid
-      // vy velocity sits on the face between cell (i,j-1) and cell (i,j)
-      bool bottom_is_solid = (j > 0 && cell_type[i * size_y + (j - 1)] == grid_cell_t::CELL_WALL);
-      if (is_solid || bottom_is_solid) {
-        grid_vy[index] = grid_previous_vy[index];
-      }
-    }
+    grid_vy[wall_vy_faces[face]] = 0.0f;
+
   }
 }
 
@@ -366,61 +384,53 @@ void Grid::forcingIncompressibility() {
   }
 }
 
-// interpolates one velocity component back to a particle and blends pic with flip.
-// neighbor_offset steps to the cell on the far side of the face the samples sit
-// on, used to reject samples that only ever touched air
-inline float Grid::sampleComponentToParticle(const TransferStencil& stencil, const float* grid_velocity,
-                                             const float* grid_previous_velocity, int neighbor_offset,
-                                             float particle_velocity) const {
+// fills the per face tables the grid to particle pass samples from.
+// neighbor_offset steps to the cell on the far side of the face
+void Grid::prepareFaceSamples(const float* grid_velocity, const float* grid_previous_velocity, int neighbor_offset,
+                              float* face_valid, float* face_flip) const {
+  // the faces below neighbor_offset are never sampled, stencils start at cell 1
+  for (int index = neighbor_offset; index < num_cells; index++) {
+
+    // a sample is valid if at least one of the two cells it borders is not air.
+    // if both are air then no fluid ever contributed to it
+    float valid = (cell_type[index] != grid_cell_t::CELL_AIR ||
+                   cell_type[index - neighbor_offset] != grid_cell_t::CELL_AIR)
+                      ? 1.0f
+                      : 0.0f;
+
+    /* pic and flip share the same weights and normalization, so the blend
+       (1 - r) * pic + r * (particle + correction) folds to
+       sum(w * (v - r * v_previous)) / sum(w) + r * particle
+       and only this one per face term needs interpolating */
+    face_valid[index] = valid;
+    face_flip[index] = valid * (grid_velocity[index] - FLIP_RATIO * grid_previous_velocity[index]);
+
+  }
+}
+
+// interpolates one velocity component back to a particle and blends pic with flip
+inline float Grid::sampleComponentToParticle(const TransferStencil& stencil, const float* face_valid,
+                                             const float* face_flip, float particle_velocity) const {
   int index_00 = stencil.base_index;
   int index_10 = index_00 + size_y;
   int index_11 = index_00 + size_y + 1;
   int index_01 = index_00 + 1;
 
-  // a sample is valid if at least one of the two cells it borders is not air.
-  // if both are air then no fluid ever contributed to it
-  float valid_00 = (cell_type[index_00] != grid_cell_t::CELL_AIR ||
-                    cell_type[index_00 - neighbor_offset] != grid_cell_t::CELL_AIR)
-                       ? 1.0f
-                       : 0.0f;
-  float valid_10 = (cell_type[index_10] != grid_cell_t::CELL_AIR ||
-                    cell_type[index_10 - neighbor_offset] != grid_cell_t::CELL_AIR)
-                       ? 1.0f
-                       : 0.0f;
-  float valid_11 = (cell_type[index_11] != grid_cell_t::CELL_AIR ||
-                    cell_type[index_11 - neighbor_offset] != grid_cell_t::CELL_AIR)
-                       ? 1.0f
-                       : 0.0f;
-  float valid_01 = (cell_type[index_01] != grid_cell_t::CELL_AIR ||
-                    cell_type[index_01 - neighbor_offset] != grid_cell_t::CELL_AIR)
-                       ? 1.0f
-                       : 0.0f;
-
   // invalid samples are dropped, so the remaining weights no longer sum to one
-  float valid_weight_sum = valid_00 * stencil.weight_00 + valid_10 * stencil.weight_10 +
-                           valid_11 * stencil.weight_11 + valid_01 * stencil.weight_01;
+  float valid_weight_sum = stencil.weight_00 * face_valid[index_00] + stencil.weight_10 * face_valid[index_10] +
+                           stencil.weight_11 * face_valid[index_11] + stencil.weight_01 * face_valid[index_01];
 
   // nothing to interpolate from, particle keeps its current velocity
   if (valid_weight_sum <= 0.0f) {
+
     return particle_velocity;
+
   }
 
-  // pic velocity = weighted average of the current grid velocities
-  float pic = (valid_00 * stencil.weight_00 * grid_velocity[index_00] +
-               valid_10 * stencil.weight_10 * grid_velocity[index_10] +
-               valid_11 * stencil.weight_11 * grid_velocity[index_11] +
-               valid_01 * stencil.weight_01 * grid_velocity[index_01]) /
-              valid_weight_sum;
+  float blended = stencil.weight_00 * face_flip[index_00] + stencil.weight_10 * face_flip[index_10] +
+                  stencil.weight_11 * face_flip[index_11] + stencil.weight_01 * face_flip[index_01];
 
-  // flip correction = weighted average of the velocity CHANGE
-  float correction = (valid_00 * stencil.weight_00 * (grid_velocity[index_00] - grid_previous_velocity[index_00]) +
-                      valid_10 * stencil.weight_10 * (grid_velocity[index_10] - grid_previous_velocity[index_10]) +
-                      valid_11 * stencil.weight_11 * (grid_velocity[index_11] - grid_previous_velocity[index_11]) +
-                      valid_01 * stencil.weight_01 * (grid_velocity[index_01] - grid_previous_velocity[index_01])) /
-                     valid_weight_sum;
-
-  // blend pic against flip, where flip is the particle velocity plus the change
-  return (1.0f - FLIP_RATIO) * pic + FLIP_RATIO * (particle_velocity + correction);
+  return blended / valid_weight_sum + FLIP_RATIO * particle_velocity;
 }
 
 // interpolates the corrected grid velocities back onto the particles, reusing the
@@ -428,15 +438,15 @@ inline float Grid::sampleComponentToParticle(const TransferStencil& stencil, con
 void Grid::transferVelocitiesToParticles(Particle* particles, int num_particles) {
   // vx samples sit on vertical faces between cell (i-1,j) and cell (i,j), so in
   // this column major layout the neighbouring cell is one column back
-  const int vx_neighbor_offset = size_y;
+  prepareFaceSamples(grid_vx, grid_previous_vx, size_y, vx_face_valid, vx_face_flip);
   // vy samples sit on horizontal faces between cell (i,j-1) and cell (i,j)
-  const int vy_neighbor_offset = 1;
+  prepareFaceSamples(grid_vy, grid_previous_vy, 1, vy_face_valid, vy_face_flip);
 
   for (int i = 0; i < num_particles; i++) {
-    particles[i].vx =
-        sampleComponentToParticle(vx_stencils[i], grid_vx, grid_previous_vx, vx_neighbor_offset, particles[i].vx);
-    particles[i].vy =
-        sampleComponentToParticle(vy_stencils[i], grid_vy, grid_previous_vy, vy_neighbor_offset, particles[i].vy);
+
+    particles[i].vx = sampleComponentToParticle(vx_stencils[i], vx_face_valid, vx_face_flip, particles[i].vx);
+    particles[i].vy = sampleComponentToParticle(vy_stencils[i], vy_face_valid, vy_face_flip, particles[i].vy);
+
   }
 }
 
@@ -520,70 +530,91 @@ void Grid::pushParticlesApart(Particle* particles, int num_particles, int num_it
   float min_dist = 2.0f * particle_radius;
   float min_dist_squared = min_dist * min_dist;
 
+  // local copies so the inner loop keeps them in registers
+  const float inv_spacing = p_inv_spacing;
+  const int num_x = p_num_x;
+  const int num_y = p_num_y;
+  const int* cell_starts = first_cell_particle;
+  const int* sorted_ids = cell_particle_ids;
+
   for (int iter = 0; iter < num_iterations; iter++) {
+
     for (int i = 0; i < num_particles; i++) {
+
       float px = particles[i].x_pos;
       float py = particles[i].y_pos;
 
       // find which cell this particle is in
-      int pxi = (int)(px * p_inv_spacing);
-      int pyi = (int)(py * p_inv_spacing);
+      int pxi = (int)(px * inv_spacing);
+      int pyi = (int)(py * inv_spacing);
 
       // check this cell and all 8 neighbors (3x3 region)
       int x0 = (pxi - 1 > 0) ? pxi - 1 : 0;
       int y0 = (pyi - 1 > 0) ? pyi - 1 : 0;
-      int x1 = (pxi + 1 < p_num_x - 1) ? pxi + 1 : p_num_x - 1;
-      int y1 = (pyi + 1 < p_num_y - 1) ? pyi + 1 : p_num_y - 1;
+      int x1 = (pxi + 1 < num_x - 1) ? pxi + 1 : num_x - 1;
+      int y1 = (pyi + 1 < num_y - 1) ? pyi + 1 : num_y - 1;
 
-      for (int xi = x0; xi <= x1; xi++) {
-        for (int yi = y0; yi <= y1; yi++) {
-          int cell_nr = xi * p_num_y + yi;
+      // cells y0..y1 of one column sit next to each other in the sorted id list,
+      // so each column is a single contiguous run
+      for (int xi = x0; (xi <= x1) && (y0 <= y1); xi++) {
 
-          // iterate over all particles in this cell
-          int first_idx = first_cell_particle[cell_nr];
-          int last_idx = first_cell_particle[cell_nr + 1];
+        int first_idx = cell_starts[xi * num_y + y0];
+        int last_idx = cell_starts[xi * num_y + y1 + 1];
 
-          for (int j = first_idx; j < last_idx; j++) {
-            int id = cell_particle_ids[j];
+        for (int j = first_idx; j < last_idx; j++) {
 
-            // symmetric check: skip if we've already handled this pair, which
-            // also skips the particle itself. when we processed particle 'id'
-            // we already pushed it away from 'i'
-            if (id <= i) continue;
+          int id = sorted_ids[j];
 
-            float qx = particles[id].x_pos;
-            float qy = particles[id].y_pos;
+          // symmetric check: skip if we've already handled this pair, which
+          // also skips the particle itself. when we processed particle 'id'
+          // we already pushed it away from 'i'
+          if (id <= i) {
 
-            // vector from particle i to particle id
-            float dx = qx - px;
-            float dy = qy - py;
-            float dist_squared = dx * dx + dy * dy;
+            continue;
 
-            // skip if too far apart or exactly overlapping
-            if (dist_squared > min_dist_squared || dist_squared == 0.0f) continue;
-
-            // compute actual distance and push amount
-            // use quakeii fast inverse sqrt to avoid expensive sqrt and division
-            float invDist = utils::fastInvSqrt(dist_squared);
-            float push = 0.5f * (min_dist * invDist - 1.0f);
-
-            // scale the direction vector by push amount
-            dx *= push;
-            dy *= push;
-
-            // push particles apart (each moves half the overlap distance)
-            particles[i].x_pos = (px - dx);
-            particles[i].y_pos = (py - dy);
-            particles[id].x_pos = (qx + dx);
-            particles[id].y_pos = (qy + dy);
-
-            // update px, py since particle i moved
-            px = particles[i].x_pos;
-            py = particles[i].y_pos;
           }
+
+          float qx = particles[id].x_pos;
+          float qy = particles[id].y_pos;
+
+          // vector from particle i to particle id
+          float dx = qx - px;
+          float dy = qy - py;
+          float dist_squared = dx * dx + dy * dy;
+
+          // skip if too far apart or exactly overlapping
+          if (dist_squared > min_dist_squared || dist_squared == 0.0f) {
+
+            continue;
+
+          }
+
+          // compute actual distance and push amount
+          // use quakeii fast inverse sqrt to avoid expensive sqrt and division
+          float invDist = utils::fastInvSqrt(dist_squared);
+          float push = 0.5f * (min_dist * invDist - 1.0f);
+
+          // scale the direction vector by push amount
+          dx *= push;
+          dy *= push;
+
+          // push particles apart (each moves half the overlap distance).
+          // particle i stays in px/py and is written back once below, which is
+          // safe because id > i so this loop never stores to particle i
+          px = px - dx;
+          py = py - dy;
+          particles[id].x_pos = (qx + dx);
+          particles[id].y_pos = (qy + dy);
+
         }
+
       }
+
+      particles[i].x_pos = px;
+      particles[i].y_pos = py;
+
     }
+
   }
 }
 

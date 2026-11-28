@@ -229,9 +229,6 @@ void runFLIPStep() {
   unsigned long t3 = micros();
 
   // ===== STEP 5-6: PREPARE GRID =====
-  // store current grid velocities before modification (used to restoreSolidCellVelocities)
-  grid.savePreviousVelocities();
-
   // zero out velocities and weight accumulators
   grid.clearVelocitiesAndWeights();
   unsigned long t4 = micros();
