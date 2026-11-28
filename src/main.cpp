@@ -260,7 +260,7 @@ void runFLIPStep() {
 
   // ===== STEP 2: PUSH PARTICLES APART =====
   // prevent particles from clumping together
-  grid.pushParticlesApart(particles, NUM_PARTICLES, 2);  // 2 iterations
+  grid.pushParticlesApart(particles, NUM_PARTICLES, SEPARATION_ITERATIONS);
   unsigned long t2 = micros();
 
   // ===== STEP 3-4: WALL COLLISIONS & CLASSIFY =====
@@ -400,7 +400,7 @@ void setup() {
   Serial.print(DELTA_T * 1000);
   Serial.println(" ms");
   Serial.print("Target FPS: ");
-  Serial.println(1.0 / DELTA_T);
+  Serial.println(1.0 / FRAME_INTERVAL);
   Serial.print("FLIP ratio: ");
   Serial.println(FLIP_RATIO);
   Serial.print("Incompressibility iterations: ");
@@ -409,12 +409,13 @@ void setup() {
   Serial.println("\n=== Starting simulation ===");
 
   // record start time for fixed timestep control
-  lastStepTime = millis();
+  lastStepTime = micros();
 }
 
 void loop() {
-  unsigned long currentTime = millis();
-  const unsigned long stepInterval = (unsigned long)(FRAME_INTERVAL * 1000.0f);
+  // timed in microseconds so intervals that are not a whole millisecond stay exact
+  unsigned long currentTime = micros();
+  const unsigned long stepInterval = (unsigned long)(FRAME_INTERVAL * 1000000.0f);
   static unsigned long accumulatedTime = 0;
   const unsigned long maxFrameCatchup = stepInterval * 2;
 
@@ -456,7 +457,7 @@ void loop() {
     // kept to a single write: a dozen separate printfs over usb cdc stalled the
     // frame they landed on, showing up as a once per second stutter
     static unsigned long lastPrintTime = 0;
-    if (currentTime - lastPrintTime > 1000) {
+    if (currentTime - lastPrintTime > 1000000) {
       float total_ms = t_integrate + t_push + t_classify + t_grid_prep + t_p2g + t_density + t_solve + t_g2p + t_vis;
       float max_fps = 1000.0f / total_ms;  // Theoretical max FPS based on calc time
 

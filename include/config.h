@@ -44,18 +44,27 @@
 
 // general
 #define GRAVITY_MAGNITUDE 9.81f                      // gravity magnitude in m/s^2
-#define FRAME_INTERVAL 0.023f                        // real time between frames
-#define SPEED_MULTIPLIER 1.2f                        // adjust this to control speed
+#define FRAME_INTERVAL 0.010f                        // real time between frames (100 fps)
+#define SPEED_MULTIPLIER 1.7f                        // adjust this to control speed
 #define DELTA_T (FRAME_INTERVAL * SPEED_MULTIPLIER)  // physics timestep
-#define FLIP_RATIO 0.94f                             // flip vs pic ratio
+
+/* factors applied once per frame are given as their value per
+   TUNED_FRAME_INTERVAL and rescaled to the real frame interval, so their effect
+   per second does not depend on the frame rate. powf of constants folds at
+   compile time */
+#define TUNED_FRAME_INTERVAL 0.023f
+#define PER_FRAME(factor_at_tuned_interval) powf((factor_at_tuned_interval), FRAME_INTERVAL / TUNED_FRAME_INTERVAL)
+
+#define FLIP_RATIO PER_FRAME(0.99f)                  // flip vs pic ratio
 #define INCOMPRESSIBILITY_ITERATIONS 15              // number of incompressibility iterations
 #define OVERRELAXATION 1.9f                          // overrelaxation factor to speed up convergence
-#define K_FACTOR 1.0f                                // stiffness factor for density correction
+#define K_FACTOR 3.0f                                // stiffness factor for density correction
 
 // particles
 #define NUM_PARTICLES 400  // number of fluid particles
+#define SEPARATION_ITERATIONS 1  // particle push apart passes per frame
 #define RESTITUTION_FACTOR 0.2f//percentaje of velocity perserved when bouncing off a wall
-#define FRICTION_FACTOR 0.2f // percentaje of conserved velocity in direction of wall
+#define FRICTION_FACTOR PER_FRAME(0.5f) // percentaje of conserved velocity in direction of wall
 
 // grid
 #define GRID_SIZE_X 20  // grid cells in x direction
@@ -67,7 +76,7 @@
 
 // visualization
 #define PARTICLE_THRESHOLD 2.0f
-#define LED_PERSISTENCE 0.60f
+#define LED_PERSISTENCE PER_FRAME(0.60f)  // display decay per frame
 //#define PARTICLE_THRESHOLD_FOAM 5.0f  configurable with the button
 
 #endif
