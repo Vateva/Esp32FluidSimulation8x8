@@ -23,16 +23,18 @@ inline int __attribute__((always_inline)) clamp(int value, int min_val, int max_
 // inlined for performance
 // the bit twiddling goes through memcpy rather than a pointer cast: casting a
 // float* to an int* breaks strict aliasing and -O3 is free to miscompile it.
-// gcc folds these memcpys away, so this costs nothing
+// it has to be __builtin_memcpy because the esp32 framework builds with
+// -fno-builtin-memcpy, which turns a plain memcpy into two real library calls
+// inside the hottest loop of the separation pass
 inline float __attribute__((always_inline)) fastInvSqrt(float number) {
   const float threehalfs = 1.5F;
   float half_number = number * 0.5F;
   int32_t bits;
   float result;
 
-  memcpy(&bits, &number, sizeof(bits));  // reinterpret the float bits as an integer
-  bits = 0x5f3759df - (bits >> 1);       // generate initial approximation using the magic number constant
-  memcpy(&result, &bits, sizeof(result));
+  __builtin_memcpy(&bits, &number, sizeof(bits));  // reinterpret the float bits as an integer
+  bits = 0x5f3759df - (bits >> 1);                 // generate initial approximation using the magic number constant
+  __builtin_memcpy(&result, &bits, sizeof(result));
 
   result = result * (threehalfs - (half_number * result * result));  // one newton iteration to improve precision
 
