@@ -17,7 +17,7 @@ bool initQMI8658() {
   writeRegister(QMI8658_CTRL1, 0x60);
   delay(10);
 
-  // ctrl2: accelerometer settings (4g range, 1000Hz ODR)
+  // ctrl2: accelerometer settings (16g range, 250Hz ODR, 2048 LSB/g)
   writeRegister(QMI8658_CTRL2, 0x35);
 
   // ctrl3: gyroscope settings
@@ -30,7 +30,7 @@ bool initQMI8658() {
   return true;
 }
 
-// read accelerometer data in g's (1g = 9.81 m/s^2)
+// read accelerometer data in units of 4g, so 1g of acceleration reads as 0.25
 // returns false if the transfer came up short so the caller can keep its last
 // good reading. leaving the outputs untouched matters: they are uninitialized
 // stack floats at the call site and feeding garbage into gravity wrecks a frame
@@ -49,8 +49,8 @@ bool readQMI8658Accel(float* x, float* y, float* z) {
   int16_t rawY = Wire.read() | (Wire.read() << 8);
   int16_t rawZ = Wire.read() | (Wire.read() << 8);
 
-  // convert raw values to g's
-  // for 4g range: sensitivity is 8192 LSB/g
+  /* dividing the 2048 LSB/g raw values by 8192 gives a quarter of the
+     acceleration in g, which sets how strong gravity is in the simulation */
   *x = rawX / 8192.0f;
   *y = rawY / 8192.0f;
   *z = rawZ / 8192.0f;

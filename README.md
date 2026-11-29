@@ -93,11 +93,11 @@ Particle-In-Cell hybrid method combining Lagrangian particles with Eulerian grid
 - **FLIP/PIC Blending:** 99% FLIP + 1% PIC per 23ms, rescaled per frame (~99.6% FLIP at 10ms)(*)
 - **Frame Interval:** 10ms real-time (100 fps target)(*)
 - **Physics Timestep:** 17ms simulated time per frame (1.7x speed multiplier, raised from 1.2x at 23ms frames to keep the same tilt response)(*)
-- **Gravity Magnitude:** 9.81 m/s^2, direction updated from accelerometer each frame(*)
+- **Gravity:** the accelerometer's in-plane reading times `GRAVITY_MAGNITUDE` (9.81), updated each frame, so its strength follows the tilt as well as its direction. The reading comes out in units of 4g, so the device held upright gives about 2.45 m/s² in the simulation(*)
 
 ### Incompressibility Solver
 Iterative pressure projection using Gauss-Seidel with successive over-relaxation:
-- **15 Iterations:** balances accuracy vs. computation time (~1.5ms solve time)(*)
+- **15 Iterations:** balances accuracy vs. computation time (~0.6ms solve time)(*)
 - **Over-Relaxation Factor:** 1.9x to accelerate convergence(*)
 - **Density Correction:** compensates for particle drift using K-factor = 3.0, raised from 1.0 at 23ms frames to keep the same fluid volume and liveliness(*)
 - **Grid Classification:** cells marked as LIQUID, AIR, or WALL based on particle occupancy
@@ -112,7 +112,7 @@ Nine-stage FLIP cycle executed each frame:
 6. **Normalization:** divide accumulated velocities by weights, zero the fixed list of wall faces
 7. **Density Calculation:** compute particle density per cell for drift compensation
 8. **Incompressibility Solve:** iteratively adjust velocities to minimize divergence
-9. **Grid → Particle Transfer:** interpolate corrected velocities back to particles with FLIP/PIC blending, reusing the stencils cached in stage 5 (particles do not move in between, so the weights are identical). Face validity and the folded PIC/FLIP term are tabulated once per face, so each particle component needs one weighted sum and one division
+9. **Grid → Particle Transfer:** interpolate corrected velocities back to particles with FLIP/PIC blending, reusing the stencils cached in stage 5 (particles do not move in between, so the weights are identical). Face validity and the folded PIC/FLIP term are tabulated once per face, so each particle component needs two weighted sums and one division
 
 ### Spatial Hash Grid
 Efficient particle separation using uniform grid acceleration structure:
@@ -129,7 +129,7 @@ Smooth velocity transfers between particles and staggered MAC grid:
 - **4-Point Weights:** precomputed for each particle based on position
 - **Sub-Cell Accuracy:** particles can be anywhere within cell, not just at centers
 - **Weight Accumulation:** prevents velocity discontinuities at cell boundaries
-- Computed once per particle per transfer, reused for both velocity components
+- Computed once per particle and velocity component in the particle to grid pass, then reused by the grid to particle pass
 
 ### Button Control System
 State machine with debouncing for three interaction types:
@@ -157,7 +157,7 @@ Particle density mapping to LED colors with foam effect:
 - **Foam Effect:** LEDs above the current foam threshold display white at 30% brightness(*)
 - **Brightness Scaling:** base color RGB values multiplied by brightness factor (3-13)(*)
 - **LED Smoothing:** particles are bilinearly splatted into neighboring LEDs with 0.60 persistence per 23ms, rescaled per frame (~0.80 at 10ms)(*)
-- **Update Rate:** 10ms target frame interval (100 fps), with measured compute headroom up to ~295 fps
+- **Update Rate:** 10ms target frame interval (100 fps), with measured compute headroom up to ~295 fps (measured with two separation passes)
 - **Async Output:** `matrix.show()` runs in a task pinned to core 0, so the ~1.9ms WS2812 transmission overlaps the next physics step on core 1
 - Physical-to-pixel mapping: reachable particle region (meters) -> LED coordinates (0-7)
 
@@ -165,9 +165,9 @@ Particle density mapping to LED colors with foam effect:
 Real-time gravity direction from QMI8658 6-axis IMU:
 - **Sensor Mode:** accelerometer only (gyroscope disabled for efficiency)
 - **Update Frequency:** polled every 4ms by the core 0 display task, each frame picks up the latest reading
-- **Range:** ±4g with 8192 LSB/g sensitivity
+- **Range:** CTRL2 is written as 0x35, which selects ±16g at 250Hz (2048 LSB/g). Readings are divided by 8192, so they come out in units of 4g and the gravity reaching the simulation is a quarter of the real acceleration times 9.81. The rest of the tuning is set against that strength
 - **Axis Mapping:** device Y-axis → simulation X (horizontal), device X-axis → simulation Y (vertical)
-- **Magnitude:** constant 9.81 m/s², direction varies with tilt
+- **Magnitude:** scales with how far the device is tilted out of the horizontal, up to `GRAVITY_MAGNITUDE` times the converted reading
 - **Response:** fluid immediately reacts to device orientation changes
 - **Calibration:** automatic via sensor hardware, no user calibration needed
 
@@ -180,7 +180,7 @@ Real-time gravity direction from QMI8658 6-axis IMU:
 - **Frame Interval:** 10ms target (100 fps)
 - **Measured Compute Headroom:** ~3.4ms total frame time (~295 fps theoretical max)
 - **Current Frame Breakdown** (measured on hardware after both optimization passes
-  described below):
+  described below, with two separation passes per frame):
   - Integration: ~0.03ms
   - Separation: ~1.48ms
   - Classify: ~0.10ms
@@ -204,10 +204,10 @@ Real-time gravity direction from QMI8658 6-axis IMU:
   - Visualization: ~2.16ms
   - **Total:** ~8.16ms per frame
 
-Since those numbers were taken, the grid to particle transfer was changed to reuse
-the stencils computed by the particle to grid pass, and the solver's per cell wall
-coefficients were hoisted out of its iteration loop. On an x86 host build the whole
-step runs 13.5% faster; the on-device breakdown has not been re-measured.
+The first optimization pass made the grid to particle transfer reuse the stencils
+computed by the particle to grid pass and hoisted the solver's per cell wall
+coefficients out of its iteration loop, which made the step 13.5% faster on an
+x86 host build.
 
 A second pass then:
 - removed the framework's `-Os`, which had been overriding `-O3` (see below)
@@ -248,7 +248,7 @@ expensive, so the frame breakdown above overstates it.
 - **Transfer Stencils:** 2 * 400 * 20 bytes = 16 KB (shared between the two transfer passes)
 - **Face Sample Tables:** 4 * 400 * 4 bytes = 6.4 KB (grid to particle validity and folded PIC/FLIP term)
 - **Wall Face Lists:** 2 * 400 * 4 bytes = 3.2 KB (allocated for the worst case, filled once)
-- **Total:** ~40 KB for the main simulation arrays
+- **Total:** ~66 KB for the main simulation arrays
 
 ### Compiler Optimizations
 Aggressive optimization flags for maximum performance. The Arduino framework
@@ -269,7 +269,7 @@ Implemented following Ten Minute Physics tutorial closely (https://www.youtube.c
 - **Particles:** carry velocity and position, no pressure field
 - **Grid:** solves for incompressibility, enforces boundary conditions
 - **Transfer P→G:** particles scatter velocities to grid with bilinear interpolation
-- **Solve Pressure:** grid velocities adjusted to satisfy â‹…u = 0
+- **Solve Pressure:** grid velocities adjusted to satisfy ∇⋅u = 0
 - **Transfer G→P:** particles updated with FLIP/PIC blend:
   - **PIC (~0.4% per 10ms frame):** vnew = vgrid (dissipative, stable)
   - **FLIP (~99.6% per 10ms frame):** vnew = vold + (vgrid - vgrid_old) (preserves momentum)
@@ -317,8 +317,8 @@ build_flags =
     -fomit-frame-pointer
     ; disable debug overhead
     -DCORE_DEBUG_LEVEL=0
-; the framework appends -Os after build_flags and the last -O wins, which
-; silently turned the -O3 above into a size optimized build
+; the framework appends -Os after build_flags and the last -O wins, so it has
+; to be removed for -O3 to apply
 build_unflags = -Os
 
 monitor_speed = 115200
@@ -338,7 +338,7 @@ All simulation parameters can be adjusted in `config.h`:
 Factors applied once per frame are written as `PER_FRAME(value at 23ms)`, which
 rescales them so changing `FRAME_INTERVAL` keeps their effect per second.
 ```cpp
-GRAVITY_MAGNITUDE = 9.81f          // m/s²
+GRAVITY_MAGNITUDE = 9.81f          // scale on the accelerometer reading (units of 4g)
 FRAME_INTERVAL = 0.010f            // real time between frames (100 fps)
 SPEED_MULTIPLIER = 1.7f            // time acceleration
 FLIP_RATIO = PER_FRAME(0.99f)      // FLIP vs PIC blend, 0.99 per 23ms
@@ -385,7 +385,7 @@ https://github.com/user-attachments/assets/9a86d0c9-9984-4224-b226-0375ce9b3e63
 
 ### Button Controls
 - **Single Tap:** cycle brightness (3 → 4 → 5 → 6 → 9 → 11 → 13 → 3...)
-- **Double Tap:** cycle colors (blue → cyan → green → red → orange → purple → pink → white → blue...)
+- **Double Tap:** cycle through the 17 color presets in the order listed under [Color Presets](#color-presets), from pure blue to white and back
 - **Long Press:** cycle foam threshold (none → low → medium → high → max → none...)
 ### Button funcionality test
 

@@ -43,7 +43,7 @@
 //------simulation constants------
 
 // general
-#define GRAVITY_MAGNITUDE 9.81f                      // gravity magnitude in m/s^2
+#define GRAVITY_MAGNITUDE 9.81f                      // scale on the accelerometer reading, 1g of tilt gives a quarter of this
 #define FRAME_INTERVAL 0.010f                        // real time between frames (100 fps)
 #define SPEED_MULTIPLIER 1.7f                        // adjust this to control speed
 #define DELTA_T (FRAME_INTERVAL * SPEED_MULTIPLIER)  // physics timestep
